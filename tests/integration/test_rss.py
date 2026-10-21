@@ -41,3 +41,51 @@ def test_feed_path_may_point_into_a_subdirectory(site_factory, builder):
     site = site_factory("blog", overlay="blog_site")
     _, out = builder(site, config_overrides={("blog", "rss", "path"): "feeds/blog.xml"})
     assert (out / "feeds" / "blog.xml").exists()
+
+
+CONTENT_ENCODED = "{http://purl.org/rss/1.0/modules/content/}encoded"
+
+FULL_CONTENT_POST = """---
+title: Feed Post
+date: 2025-05-01
+---
+
+The whole body, not just an excerpt. See [the notes](notes/) and [home](/).
+
+![A red square](red.png)
+"""
+
+
+class TestFullContent:
+    @pytest.fixture
+    def feed_site(self, site_factory, image_factory):
+        site = site_factory("blog", overlay="blog_site")
+        post_dir = site / "content" / "blog"
+        (post_dir / "2025-05-01-feed-post.md").write_text(FULL_CONTENT_POST, encoding="utf-8")
+        image_factory(post_dir / "red.png", size=(64, 64))
+        return site
+
+    @staticmethod
+    def feed_item(out, title):
+        tree = ET.parse(next(out.rglob("feed.xml")))
+        return next(i for i in tree.getroot().iter("item") if i.findtext("title") == title)
+
+    def test_item_carries_the_whole_post_with_absolute_urls(self, feed_site, builder):
+        from bs4 import BeautifulSoup
+
+        _, out = builder(feed_site, {("site", "base_url"): "https://example.com/"})
+        body = self.feed_item(out, "Feed Post").findtext(CONTENT_ENCODED)
+        assert body and "The whole body, not just an excerpt." in body
+        soup = BeautifulSoup(body, "html.parser")
+        post_dir = "https://example.com/blog/2025/05/01/feed-post/"
+        assert soup.find("a", string="the notes")["href"] == post_dir + "notes/"
+        assert soup.find("a", string="home")["href"] == "https://example.com/"
+        images = soup.find_all("img")
+        assert images and all(img["src"].startswith(post_dir) for img in images)
+        assert soup.find("button") is None
+
+    def test_full_content_false_keeps_excerpt_only(self, feed_site, builder):
+        _, out = builder(feed_site, {("blog", "rss", "full_content"): False})
+        item = self.feed_item(out, "Feed Post")
+        assert item.find(CONTENT_ENCODED) is None
+        assert item.findtext("description")

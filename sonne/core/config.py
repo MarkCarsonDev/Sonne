@@ -61,6 +61,7 @@ DEFAULT_CONFIG = {
             "enabled": True,
             "path": "feed.xml",
             "max_items": 20,
+            "full_content": True,
         },
         "date_archives": True,
         "archive_template": "archive.html",

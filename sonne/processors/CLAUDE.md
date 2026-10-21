@@ -36,3 +36,5 @@
 - **RSS**: all text interpolated into the feed goes through
   `xml.sax.saxutils.escape`; dates through the local-timezone RFC-822
   helper. No CDATA, no hardcoded `+0000`.
+  Full post bodies (`blog.rss.full_content`) go in `<content:encoded>` as
+  escaped HTML with absolute URLs (`_feed_html`), not CDATA.

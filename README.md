@@ -542,6 +542,7 @@ Relative to the site directory unless absolute.
 | `blog.rss.enabled` | `true` | Write an RSS feed. `blog.rss: false` (or `true`) is shorthand for this. |
 | `blog.rss.path` | `feed.xml` | Feed path inside the output directory. |
 | `blog.rss.max_items` | `20` | Maximum number of posts in the feed. |
+| `blog.rss.full_content` | `true` | Put each post's full HTML in the feed (`<content:encoded>`, link and image URLs made absolute), so feed readers and e-readers show the whole post with its images. `false` leaves only the excerpt. |
 | `blog.date_archives` | `true` | Generate year, month and day archive pages. |
 | `blog.archive_template` | `archive.html` | Template for the archive pages. |
 

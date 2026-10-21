@@ -196,6 +196,11 @@
               "description": "Maximum number of items in the feed",
               "minimum": 1,
               "default": 20
+            },
+            "full_content": {
+              "type": "boolean",
+              "description": "Include each post's full HTML in the feed (content:encoded, absolute URLs) so feed readers show the whole post with its images",
+              "default": true
             }
           }
         },

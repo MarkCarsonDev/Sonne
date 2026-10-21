@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Full post content in the RSS feed**: each item now carries the post's
+  whole HTML in `<content:encoded>`, with relative link and image URLs made
+  absolute (images keep pointing at the dithered copies) and the "view
+  original" buttons removed. Feed readers used to get only the one-line
+  excerpt. On by default; `blog.rss.full_content: false` keeps feeds
+  excerpt-only.
 - **Variables in content**: content files can be rendered through Jinja
   before markdown conversion — variables, loops, filters, includes. Opt-in
   via `content.render_jinja: true` or per-file `jinja: true|false` front

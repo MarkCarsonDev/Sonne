@@ -16,7 +16,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
+from urllib.parse import urljoin
 from xml.sax.saxutils import escape
+
+from bs4 import BeautifulSoup
 
 from sonne.processors.blog_urls import BlogUrls
 from sonne.utils.build_stats import BuildStatistics
@@ -1056,6 +1059,7 @@ class BlogProcessor:
             '<?xml version="1.0" encoding="UTF-8" ?>\n'
             '<rss version="2.0"\n'
             '    xmlns:atom="http://www.w3.org/2005/Atom"\n'
+            '    xmlns:content="http://purl.org/rss/1.0/modules/content/"\n'
             '    xmlns:media="http://search.yahoo.com/mrss/">\n'
             "<channel>\n"
             f"    <title>{escape(str(site_title))}</title>\n"
@@ -1079,6 +1083,11 @@ class BlogProcessor:
         if cover_rel:
             cover_url = f"{site_url}{self._post_directory_url(post)}/{cover_rel.lstrip('/')}"
             media_tag = f'\n        <media:thumbnail url="{_xml_attribute(cover_url)}" />'
+        content_tag = ""
+        if self.config.get("blog", "rss", "full_content", default=True):
+            base_url = f"{site_url}{self._post_directory_url(post).rstrip('/')}/"
+            body = _feed_html(str(post.get("content") or ""), base_url)
+            content_tag = f"\n        <content:encoded>{escape(body)}</content:encoded>"
         return (
             "    <item>\n"
             f"        <title>{escape(str(post['title']))}</title>\n"
@@ -1087,6 +1096,7 @@ class BlogProcessor:
             f"        <pubDate>{_rfc822(post.get('date'))}</pubDate>\n"
             f"        <author>{escape(str(author))}</author>\n"
             f"        <description>{escape(str(post['excerpt']))}</description>"
+            f"{content_tag}"
             f"{media_tag}\n"
             "    </item>\n"
         )
@@ -1433,6 +1443,41 @@ def _format_kb(size_kb: Optional[float]) -> str:
 
 def _xml_attribute(value: str) -> str:
     return escape(value, {'"': "&quot;"})
+
+
+_URL_ATTRIBUTES = ("href", "src", "poster", "data-original-src", "data-dithered-src")
+
+
+def _feed_html(html_content: str, base_url: str) -> str:
+    """Make a post body fit for feed readers, which show it away from the site.
+
+    Relative link and image URLs are made absolute against the post's
+    directory (images keep pointing at the dithered copies), and the "view
+    original" buttons, which need the site's JavaScript, are removed.
+
+    Args:
+        html_content: The post's rendered HTML.
+        base_url: Absolute URL of the post's directory, ending in "/".
+
+    Returns:
+        The rewritten HTML.
+    """
+    soup = BeautifulSoup(html_content, "html.parser")
+    for button in soup.find_all("button"):
+        button.decompose()
+    for tag in soup.find_all(True):
+        for attribute in _URL_ATTRIBUTES:
+            value = tag.get(attribute)
+            if isinstance(value, str) and value.strip():
+                tag[attribute] = urljoin(base_url, value.strip())
+        srcset = tag.get("srcset")
+        if isinstance(srcset, str) and srcset.strip():
+            candidates = []
+            for candidate in srcset.split(","):
+                url, _, descriptor = candidate.strip().partition(" ")
+                candidates.append(f"{urljoin(base_url, url)} {descriptor}".strip())
+            tag["srcset"] = ", ".join(candidates)
+    return str(soup)
 
 
 def _rfc822(dt: Any) -> str:
