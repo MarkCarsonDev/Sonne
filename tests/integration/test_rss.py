@@ -78,10 +78,11 @@ class TestFullContent:
         assert body and "The whole body, not just an excerpt." in body
         soup = BeautifulSoup(body, "html.parser")
         post_dir = "https://example.com/blog/2025/05/01/feed-post/"
-        assert soup.find("a", string="the notes")["href"] == post_dir + "notes/"
-        assert soup.find("a", string="home")["href"] == "https://example.com/"
-        images = soup.find_all("img")
-        assert images and all(img["src"].startswith(post_dir) for img in images)
+        hrefs = {a.get_text(): a.get("href") for a in soup.find_all("a")}
+        assert hrefs["the notes"] == post_dir + "notes/"
+        assert hrefs["home"] == "https://example.com/"
+        sources = [str(img.get("src")) for img in soup.find_all("img")]
+        assert sources and all(src.startswith(post_dir) for src in sources)
         assert soup.find("button") is None
 
     def test_full_content_false_keeps_excerpt_only(self, feed_site, builder):
