@@ -78,6 +78,80 @@ class TestUrlStyle:
         cfg = Config(base_dir=str(tmp_path))
         assert cfg.format_url("https://example.com/x") == "https://example.com/x"
 
+    @pytest.mark.parametrize(
+        "style,url,expected",
+        [
+            ("html", "/about#team", "/about.html#team"),
+            ("html", "/about?x=1", "/about.html?x=1"),
+            ("html", "/about/#team", "/about/index.html#team"),
+            ("directory", "/about#team", "/about/#team"),
+            ("directory", "/about?x=1#y", "/about/?x=1#y"),
+            ("clean", "/about/#team", "/about#team"),
+            ("html", "#team", "#team"),
+        ],
+    )
+    def test_query_and_fragment_stay_at_the_end(self, tmp_path, style, url, expected):
+        """B63: the style suffix goes on the path, not after a ?query or #fragment."""
+        cfg = Config(base_dir=str(tmp_path))
+        cfg.set("url_style", value=style)
+        assert cfg.format_url(url) == expected
+
+    @pytest.mark.parametrize("style", ["html", "directory", "clean"])
+    @pytest.mark.parametrize(
+        "url", ["//cdn.example.com/x", "mailto:a@example.com", "tel:+15551234", "data:,x"]
+    )
+    def test_non_path_urls_untouched(self, tmp_path, style, url):
+        """B63: URLs with a scheme, and protocol-relative ones, are not site paths."""
+        cfg = Config(base_dir=str(tmp_path))
+        cfg.set("url_style", value=style)
+        assert cfg.format_url(url) == url
+
+
+class TestUnreadableConfig:
+    """B56: a config file that cannot be read stops the build.
+
+    It used to be logged and replaced by the defaults, so a build "succeeded"
+    and published a placeholder site.
+    """
+
+    def test_invalid_yaml_raises(self, tmp_path):
+        (tmp_path / "sonne.yaml").write_text('site:\n  title: "oops\n', encoding="utf-8")
+        with pytest.raises(config_module.ConfigError, match=r"sonne\.yaml"):
+            Config(base_dir=str(tmp_path))
+
+    def test_invalid_json_raises(self, tmp_path):
+        (tmp_path / "sonne.json").write_text('{"site": ', encoding="utf-8")
+        with pytest.raises(config_module.ConfigError, match=r"sonne\.json"):
+            Config(base_dir=str(tmp_path))
+
+    def test_non_mapping_raises(self, tmp_path):
+        (tmp_path / "sonne.yaml").write_text("- just\n- a list\n", encoding="utf-8")
+        with pytest.raises(config_module.ConfigError, match="mapping"):
+            Config(base_dir=str(tmp_path))
+
+    def test_empty_file_means_defaults(self, tmp_path):
+        (tmp_path / "sonne.yaml").write_text("", encoding="utf-8")
+        assert Config(base_dir=str(tmp_path)).get("site", "title") == "My Sonne Site"
+
+    @pytest.mark.parametrize(
+        "name,text",
+        [("sonne.yaml", "site:\n  title: Bom\n"), ("sonne.json", '{"site": {"title": "Bom"}}')],
+    )
+    def test_byte_order_mark_is_ignored(self, tmp_path, name, text):
+        """B57: editors on Windows may start UTF-8 files with a byte order mark."""
+        (tmp_path / name).write_bytes("\ufeff".encode() + text.encode())
+        assert Config(base_dir=str(tmp_path)).get("site", "title") == "Bom"
+
+    def test_build_exits_nonzero(self, tmp_path):
+        from click.testing import CliRunner
+
+        from sonne.cli.commands import cli
+
+        (tmp_path / "sonne.yaml").write_text('site:\n  title: "oops\n', encoding="utf-8")
+        result = CliRunner().invoke(cli, ["build", "-p", str(tmp_path), "--no-progress"])
+        assert result.exit_code != 0
+        assert not (tmp_path / "output" / "index.html").exists()
+
 
 class TestKnownBugs:
     def test_loading_config_does_not_mutate_defaults(self, tmp_path):
@@ -134,6 +208,11 @@ class TestValidate:
             (("site", {}), "Missing 'site' configuration section"),
             (("site", "title", ""), "Site title is not set"),
             (("site", "base_url", ""), "Site base_url is not set"),
+            (
+                ("site", "base_url", "https://user.github.io/repo/"),
+                "site.base_url has a path (/repo/), but Sonne's links start at the "
+                "domain root: serve the site at https://user.github.io/ or links will break",
+            ),
             (("paths", {}), "Missing 'paths' configuration section"),
             (("paths", "templates", ""), "Required path 'templates' is not set"),
             (("images", "formats", "webp"), "images.formats should be a list"),
@@ -152,6 +231,11 @@ class TestValidate:
     )
     def test_each_problem_is_reported(self, tmp_path, setting, expected):
         assert config_with(tmp_path, setting).validate() == [expected]
+
+    @pytest.mark.parametrize("base_url", ["https://example.com", "https://example.com/", ""])
+    def test_base_url_at_the_domain_root_is_fine(self, tmp_path, base_url):
+        problems = config_with(tmp_path, ("site", "base_url", base_url)).validate()
+        assert not [p for p in problems if "has a path" in p]
 
     def test_disabled_blog_is_not_validated(self, tmp_path):
         cfg = config_with(tmp_path, ("blog", "enabled", False), ("blog", "directory", ""))

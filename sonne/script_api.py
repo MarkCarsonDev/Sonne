@@ -11,9 +11,10 @@ checkers and linters know where they come from::
     sonne_var("team", [{"name": "Ada", "role": "Engineer"}])
     sonne_filter("shout", lambda text: str(text).upper())
 
-They only work while Sonne is running the script during a build; each call
-goes to the build that is executing the script. Calling them anywhere else
-raises RuntimeError. (For backward compatibility the same functions
+They work while Sonne builds a site: in the script itself, in threads the
+script starts, and in filters and globals it registers when templates call
+them. Each call goes to the build that is running. Calling them anywhere
+else raises RuntimeError. (For backward compatibility the same functions
 are also injected into every script as globals, so older scripts without
 the import keep working; the import is the preferred, documented form.)
 """
@@ -58,6 +59,10 @@ class ScriptHooks:
 
 
 _active_hooks: ContextVar[Optional[ScriptHooks]] = ContextVar("sonne_script_hooks", default=None)
+# The build being run, for code a script runs outside its own context:
+# threads it starts (a new thread does not inherit _active_hooks) and
+# filters it registered, called while templates render (B75).
+_build_hooks: Optional[ScriptHooks] = None
 
 NOT_IN_A_SCRIPT = (
     "sonne.script_api functions can only be called while Sonne runs a data script "
@@ -82,8 +87,26 @@ def running_script(hooks: ScriptHooks) -> Iterator[None]:
         _active_hooks.reset(token)
 
 
+@contextmanager
+def active_build(hooks: ScriptHooks) -> Iterator[None]:
+    """Route script API calls from anywhere in the process to hooks during a build.
+
+    Used by SiteGenerator around a whole build, not by scripts.
+
+    Args:
+        hooks: The running build's hook implementations.
+    """
+    global _build_hooks
+    previous = _build_hooks
+    _build_hooks = hooks
+    try:
+        yield
+    finally:
+        _build_hooks = previous
+
+
 def _current_hooks() -> ScriptHooks:
-    hooks = _active_hooks.get()
+    hooks = _active_hooks.get() or _build_hooks
     if hooks is None:
         raise RuntimeError(NOT_IN_A_SCRIPT)
     return hooks
@@ -92,9 +115,10 @@ def _current_hooks() -> ScriptHooks:
 def sonne_var(name: str, value: Any) -> None:
     """Publish a variable to every template (and to content Jinja).
 
-    The variable is available both bare (``{{ name }}``) and as
-    ``{{ site.name }}``. A name that matches a site config key or data-file
-    key replaces that value, with a warning.
+    Templates read it as ``{{ data.name }}``. Only with the legacy
+    ``variables.flatten_data: true`` is it also available bare
+    (``{{ name }}``) and as ``{{ site.name }}``, where a name matching a site
+    config key or data-file key replaces that value, with a warning.
 
     Args:
         name: Variable name used in templates.

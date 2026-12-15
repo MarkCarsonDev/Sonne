@@ -41,3 +41,16 @@ def page_url(output_path: PurePosixPath) -> str:
         directory = output_path.parent.as_posix()
         return "/" if directory == "." else f"/{directory}/"
     return "/" + output_path.as_posix()
+
+
+def canonical_page_path(url: str) -> str:
+    """A page URL without what the URL style adds: "/about.html", "/about/" -> "/about".
+
+    The site root is "/". Lets a link name a page in any style (B106).
+    """
+    path = url.split("#", 1)[0].split("?", 1)[0]
+    for ending in ("/index.html", "/index.htm", ".html", ".htm"):
+        if path.endswith(ending):
+            path = path[: -len(ending)]
+            break
+    return "/" + path.strip("/")

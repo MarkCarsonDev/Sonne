@@ -8,11 +8,11 @@ site:
     - text: Home
       url: /
     - text: About
-      url: /about/
+      url: /about
     - text: Blog
-      url: /blog/
+      url: /blog
     - text: Projects
-      url: /projects/
+      url: /projects
   weather:
     location: Long Beach, CA
     latitude: 33.77

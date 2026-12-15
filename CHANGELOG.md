@@ -61,6 +61,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose system asks for more contrast or uses forced colours.
 - A built-in blog index template (fallback) with accessible pagination,
   for sites without their own `blog_list.html`.
+- Template helpers `page_url(path)` and `feed_url()`. `page_url('/about')`
+  gives the page's URL in the site's `url_style` (`/about`, `/about/` or
+  `/about.html`), whichever way the link spells it, and keeps a `?query` or
+  `#fragment`. `feed_url()` follows `blog.rss.path` and is empty when no
+  feed is written. The starter templates use them for their navigation,
+  feed links and content links, which pointed at missing pages in some URL
+  styles (B105, B106).
+- Post fields `cover_url` and `cover_dithered_url`: root-relative URLs of a
+  post's cover image, right on listing pages as well as the post (B92).
 - Template helpers `blog_url()`, `tag_url()`, `category_url()` and
   `archive_url()` for linking to blog pages. They follow `blog.directory`
   and `url_style` and slugify terms like the pages themselves. The bundled
@@ -127,6 +136,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `path_utils.safe_join`, `get_relative_path_safe`.
 
 ### Changed
+- `sonne build` exits with status 1 when pages failed to render: a template
+  that raised an error, a template the page's front matter names but that
+  does not exist (or that includes a missing one), a post that could not be
+  parsed or rendered, or a listing page or feed that failed. The pages are
+  still written (`sonne serve` shows the error in the browser) and the
+  errors are listed at the end. Before, the build reported success and CI
+  deployed the error pages (B61). A missing *default* template (`page.html`)
+  is still only a warning: such pages are written without a template.
+- A config file that cannot be parsed, or that is not a mapping of
+  settings, stops the build. It used to be logged and replaced by the
+  defaults, so the build succeeded and published a placeholder "My Sonne
+  Site" (B56).
+- Each build removes the pages, posts, listing pages, feeds and post images
+  that the previous build rendered and this one did not: deleted pages,
+  posts turned back into drafts and tag pages no post uses any more. They
+  stayed in the output folder, and were deployed, until a `--clean` build.
+  Files Sonne did not render (a `CNAME`, a verification file) are kept; the
+  list of rendered files is kept in `paths.cache` (`rendered_outputs.json`)
+  (B59).
+- `sonne build --clean` keeps a `.git` folder in the output folder, so the
+  output can be a deploy repository (for example a GitHub Pages checkout).
+- **Breaking (pre-1.0):** `paths.output` may no longer be the site folder,
+  a folder containing it, or a source folder or a folder inside one. Such a
+  build is refused before anything is written; `--clean` used to delete
+  the site (B55).
+- **Breaking (pre-1.0):** a data script that raises an error or calls
+  `sys.exit()` with a non-zero status fails the build (exit status 1). The
+  other scripts and the pages still run. `sys.exit()` used to end the whole
+  build, often with status 0; `sys.exit(0)` now only ends that script
+  (B73).
+- **Breaking (pre-1.0):** front matter that cannot be read (invalid YAML,
+  or not a mapping) is a build error and the file is skipped. It used to be
+  ignored, so a `draft: true` post was published with its front matter
+  shown as text (B65). A config file with an extension other than `.yaml`,
+  `.yml` or `.json` is refused (B76).
+- **Breaking (pre-1.0):** Python-Markdown's `meta` extension is no longer
+  loaded. Front matter is Sonne's own `---` block; the extension also read
+  lines like "Update: ..." or "Q: ..." at the top of a page as metadata and
+  removed them (B66).
+- **Breaking (pre-1.0):** content rendered with Jinja (`jinja: true`) is
+  not HTML-escaped, as the README always said: `{{ data.snippet }}` with
+  HTML in it is inserted as HTML (B68). `| markdown` returns HTML that is
+  not escaped again (B69).
+- Heading ids (`toc`) come from Sonne's `slugify`, like tag and post URLs,
+  so `## Café & Co` gets `cafe-co`. Links to headings with non-ASCII
+  characters or symbols change once (B72).
+- Post images and covers are linked from the site root
+  (`/blog/2025/01/01/post/pic.png`), not relative to the page, which broke
+  on hosts that serve `/post` without a redirect and on listing pages
+  (B91, B92). Image references inside raw HTML and reference-style images
+  are found too, and `my%20pic.png` finds `my pic.png` (B93, B94).
+- With `url_style: html`, each post's images go in a folder named after the
+  post (`blog/2025/01/01/post/`); posts of one day shared a folder, so
+  their images overwrote each other (B91).
+- `blog.url_pattern` may start or end with `/` and use format specs
+  (`{month:02d}`); `config validate` reports a pattern with an unknown
+  placeholder or one that leaves the blog folder. Such patterns used to
+  fail every post (B97). `archive_url()` no longer ends in `/`, so archive
+  links work with `url_style: html` (B98).
+- Posts whose URLs clash (the same title with `url_pattern: "{slug}"`, or
+  the same `slug:`) are published at `<slug>-2`, `<slug>-3` with a warning;
+  the oldest keeps its URL. One used to replace the other while listings
+  showed both. Any other two outputs written to one file warn (B104).
+- With the blog enabled, the blog index, the tag and category indexes and
+  the feed are written even when there are no posts yet, so the starters'
+  links to them work on a new site (B105).
+- The static copy publishes dot-files such as `.well-known/`, `.nojekyll`
+  and `.htaccess`, and follows folders that are symbolic links. Only
+  version-control and OS clutter (`.git`, `.gitignore`, `.DS_Store`,
+  `Thumbs.db`, `._*` and the like) is left out (B107).
+- Images in one `static/images` folder that share a name but not an
+  extension (`a.jpg`, `a.png`) get their own dithered copies,
+  `dithered/a-jpg.png` and `dithered/a-png.png`; both used to write
+  `dithered/a.png` (B112).
+- Transparent images keep their transparency when dithered, and JPEG
+  copies of them are put on white; the transparent parts used to become
+  black. Cached images are regenerated once (B111).
+- Accessibility checks and page-size labels cover only the pages Sonne
+  rendered, not HTML files copied from `static/` (B116).
 - **Breaking (pre-1.0):** data files and script variables are only under
   `data` by default: `{{ team }}` and `{{ site.team }}` become
   `{{ data.team }}`, and a key of a mapping data file becomes
@@ -258,6 +346,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   paint, and the JS no longer polls the nonexistent `/api/battery-status`.
 
 ### Fixed
+- **Data loss:** `paths.output` pointing at the site folder (`.`), a folder
+  containing it (`..`), or a source folder (`content`, `templates`,
+  `static`, `data`, `scripts`, or a folder inside one) made
+  `sonne build --clean` delete the site's content, templates and config.
+  Such an output folder is now refused before anything is written (B55).
+- A UTF-8 byte order mark at the start of a file, as Windows editors and
+  Excel's "CSV UTF-8" export write, no longer hides front matter: a
+  `draft: true` post with one was published, and pages lost their title
+  and showed their front matter as text. Config files, JSON data files and
+  CSV column names are read without it too (B57).
+- `sonne serve` handles each connection in its own thread. Browsers open
+  spare connections that send nothing, and the one-at-a-time server waited
+  on them, so pages hung until the browser gave up (B58).
+- A control character in a post (for example pasted from a word processor)
+  no longer makes the RSS feed invalid XML; characters XML 1.0 forbids are
+  dropped from the feed (B60).
+- Tags or categories that differ but share a URL slug ("C", "C++" and "C#"
+  are all `c`) are still listed on one page, so their URLs do not change,
+  but the build now warns and names them (B62).
+- `Config.format_url` and the blog URL helpers keep a `?query` or
+  `#fragment` at the end (`/about.html#team`, not `/about#team.html`), and
+  leave URLs with a scheme (`mailto:`, `tel:`) and protocol-relative URLs
+  alone (B63).
+- `site.base_url` with a path (`https://user.github.io/repo/`) gets a
+  configuration warning: Sonne's links start at the domain root, so such a
+  site's links break (B64). Hosting below a path is on the backlog.
+- A content page or template whose content Jinja fails to render is a
+  build error, instead of being published as raw template source (B67).
+- `| date` formats dates that YAML or JSON left as strings
+  (`"2025-03-04"`) instead of failing the page (B70).
+- A post rendered without `blog_post.html` keeps its own title, not
+  "Untitled" (B71).
+- Data scripts can import helpers from `scripts/_*.py`, as the README says,
+  and changes to them are picked up by `sonne serve`. `sonne_var` and the
+  other script API functions work in threads a script starts (B74, B75).
+- `blog.directory` written with backslashes works on every system (B77).
+  `site.language` must be a non-empty string: `language: no` (Norwegian)
+  loaded as `false` (B78).
+- `sonne build` run from inside `content/` builds the site, instead of
+  creating `content/output` and `content/.cache` (B79).
+- Template validation runs after data scripts register their filters, so
+  templates using them are not reported as broken (B80); a site without a
+  `templates/` folder builds (with a warning) instead of stopping (B81).
+- `sonne new -p .` names the site after the folder (B82), and keeps the
+  starter config's comments when setting the title (B83).
+- `sonne build -q` prints only errors (B84). Folder names such as `[/x]`
+  are shown as written instead of crashing the build summary (B85).
+  `sonne migrate` reads config files with a byte order mark (B86).
+- `sonne serve` starts with `build.accessibility_checks: error` (findings
+  are reported, not fatal, while serving) (B87); rebuilds when the config
+  file changes (B88); serves the folder it builds into, also when
+  `paths.output` is empty (B89); and watches folders outside the site
+  (`paths.templates: ../shared/templates`) and folders moved to the trash
+  (B90).
+- Posts with `.markdown` or upper-case extensions (`.MD`) are published, and
+  posts in hidden folders (`.trash/`) are not (B95). `blog.rss.path:
+  /feed.xml` writes the feed in the output folder, not at the root of the
+  disk, and a path that leaves the output folder is an error (B96).
+- Excerpts show characters, not entities (`It’s`, not `It&rsquo;s`) (B99).
+  Posts with the same date are listed in file-name order on every system
+  (B100).
+- Building twice with one `SiteGenerator` no longer lists every post twice
+  (B101); a broken post is reported once, not twice (B102); and a site
+  without a blog no longer gets an empty `blog/` folder (B103).
+- Static files are copied without their read-only permission, which made
+  the next build fail to replace them (B108).
+- A static file now at a path where a page used to be is no longer removed
+  as that page's leftover (B109). On Windows and macOS, renaming a page
+  only in case (`About.md` to `about.md`) no longer deletes it (B110).
+- Cached content images keep their dithered versions on pages; they lost
+  them on every build that used the image cache. A run where an image
+  format failed to save is not cached, and a cached image whose files were
+  changed is regenerated (B113).
+- `dither_method: color_lab` places its palette from a sample of the
+  image: large images needed gigabytes of memory, and an image with fewer
+  pixels than `dither_colors` failed (B114).
+- On Python 3.9 to 3.12, links such as `/map?x=1&center=2` were rewritten
+  to `/map?x=1¢er=2` in pages and feeds; attribute values are now read as
+  browsers read them on every Python version (B115).
 - Content images with the same file name in different folders no longer
   overwrite each other's variants in `/assets/images/` (one image's pixels
   were served under both). The first keeps its name; the others get their

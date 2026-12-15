@@ -1,4 +1,5 @@
 ---
+jinja: true  # lets links use page_url(), right in every url_style
 title: Welcome to My Portfolio
 template: page.html
 ---
@@ -20,8 +21,8 @@ I help businesses and individuals bring their ideas to life through thoughtful d
 
 ## Featured Work
 
-Check out some of my [recent projects](/portfolio/) or learn more [about me](/about/).
+Check out some of my [recent projects]({{ page_url('/portfolio') }}) or learn more [about me]({{ page_url('/about') }}).
 
 ## Let's Work Together
 
-Have a project in mind? [Get in touch](/contact/) and let's discuss how I can help bring your vision to reality.
+Have a project in mind? [Get in touch]({{ page_url('/contact') }}) and let's discuss how I can help bring your vision to reality.

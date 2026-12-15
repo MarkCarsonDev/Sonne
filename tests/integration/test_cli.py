@@ -115,6 +115,34 @@ class TestServeInternals:
 
         assert ReuseAddrTCPServer.allow_reuse_address is True
 
+    def test_an_idle_connection_does_not_block_other_requests(self, tmp_path):
+        """B58: browsers open spare connections and send nothing on them.
+
+        A one-request-at-a-time server waits on such a connection, and every
+        page load hangs until the browser gives up on it.
+        """
+        import functools
+        import socket
+        import threading
+        import urllib.request
+
+        from sonne.cli.commands import QuietHTTPRequestHandler, ReuseAddrTCPServer
+
+        (tmp_path / "index.html").write_text("hello", encoding="utf-8")
+        handler = functools.partial(QuietHTTPRequestHandler, directory=str(tmp_path))
+        server = ReuseAddrTCPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        idle = socket.create_connection(("127.0.0.1", port))
+        try:
+            url = f"http://127.0.0.1:{port}/index.html"
+            with urllib.request.urlopen(url, timeout=3) as response:
+                assert response.read() == b"hello"
+        finally:
+            idle.close()
+            server.shutdown()
+            server.server_close()
+
     def test_rebuild_helper_reloads_config(self, site_factory):
         # The watch rebuild must re-read sonne.yaml, not reuse the Config
         # captured at serve startup.

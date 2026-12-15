@@ -16,7 +16,7 @@
             <nav aria-label="Main">
                 <ul>
                     <li><a href="/"{% if page.url == "/" %} aria-current="page"{% endif %}>Home</a></li>
-                    <li><a href="/about/"{% if page.url in ["/about", "/about/", "/about.html"] %} aria-current="page"{% endif %}>About</a></li>
+                    <li><a href="{{ page_url('/about') }}"{% if page.url == page_url('/about') %} aria-current="page"{% endif %}>About</a></li>
                 </ul>
             </nav>
         </div>

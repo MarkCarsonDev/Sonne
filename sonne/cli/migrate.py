@@ -91,7 +91,8 @@ def plan_migration(config_path: Path) -> MigrationPlan:
         raise ValueError(f"Unsupported config format: {config_path.name}")
     raw = config_path.read_bytes()
     newline = "\r\n" if b"\r\n" in raw else "\n"
-    original_text = raw.decode("utf-8").replace("\r\n", "\n")
+    # utf-8-sig, as builds read it: a byte order mark is not content (B86).
+    original_text = raw.decode("utf-8-sig").replace("\r\n", "\n")
     is_yaml = ext in YAML_EXTENSIONS
     parsed = _parse(original_text, is_yaml)
     if not isinstance(parsed, dict):
@@ -189,9 +190,7 @@ def _edit_yaml_text(
             # Removal, or a rename whose new key is already set (the new key wins).
             lines = _without_block(lines, key_line)
         elif change.new_path[:-1] == change.path[:-1]:
-            lines[key_line.index] = _renamed_key(
-                lines[key_line.index], change.path[-1], change.new_path[-1]
-            )
+            lines[key_line.index] = _renamed_key(lines[key_line.index], change.new_path[-1])
         else:
             return None  # a move to another section; leave it to the full rewrite
         lines = _without_empty_parents(lines, change.path[:-1])
@@ -281,7 +280,7 @@ def _has_value_on_line(line: str) -> bool:
     return bool(after_colon.split("#", 1)[0].strip())
 
 
-def _renamed_key(line: str, old_key: str, new_key: str) -> str:
+def _renamed_key(line: str, new_key: str) -> str:
     match = YAML_KEY_LINE.match(line)
     if match is None:
         return line

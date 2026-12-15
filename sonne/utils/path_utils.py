@@ -15,6 +15,13 @@ logger = logging.getLogger("sonne")
 # "scheme:" at the start of a URL (RFC 3986), e.g. https:, data:, mailto:.
 URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
+
+def split_url_suffix(url: str) -> tuple[str, str]:
+    """``/a.png?v=2#x`` -> (``/a.png``, ``?v=2#x``)."""
+    split = re.search(r"[?#]", url)
+    return (url[: split.start()], url[split.start() :]) if split else (url, "")
+
+
 # Config filenames Sonne recognizes, in discovery order. Single source of
 # truth for config discovery, project detection, AND the serve watcher —
 # these previously kept three diverging copies.

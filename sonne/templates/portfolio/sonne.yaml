@@ -8,13 +8,13 @@ site:
     - text: Home
       url: /
     - text: Portfolio
-      url: /portfolio/
+      url: /portfolio
     - text: About
-      url: /about/
+      url: /about
     - text: Blog
-      url: /blog/
+      url: /blog
     - text: Contact
-      url: /contact/
+      url: /contact
 
 paths:
   content: content

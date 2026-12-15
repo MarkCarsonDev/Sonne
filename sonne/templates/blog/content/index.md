@@ -1,4 +1,5 @@
 ---
+jinja: true  # lets links use page_url(), right in every url_style
 title: Welcome to My Blog
 template: page.html
 ---
@@ -7,7 +8,7 @@ This is a blog site created with Sonne Static Site Generator. You can edit this 
 
 ## Recent Posts
 
-Check out my [latest blog posts](/blog/) or read more [about me](/about/).
+Check out my [latest blog posts]({{ page_url('/blog') }}) or read more [about me]({{ page_url('/about') }}).
 
 ## Features
 

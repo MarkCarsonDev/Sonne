@@ -10,6 +10,8 @@ text in the page flow: always visible (no hover), in the page's own colours
 import logging
 import os
 import re
+from collections.abc import Iterable, Iterator
+from typing import Optional
 from urllib.parse import unquote
 
 logger = logging.getLogger("sonne")
@@ -31,7 +33,7 @@ REMOTE_PREFIXES = ("http://", "https://", "data:")
 BYTES_PER_KB = 1024
 
 
-def inject_page_size_labels(output_dir: str) -> None:
+def inject_page_size_labels(output_dir: str, files: Optional[Iterable[str]] = None) -> None:
     """Add a page-size label to every generated HTML file under output_dir.
 
     Files that already carry a label (e.g. untouched since an earlier
@@ -39,11 +41,22 @@ def inject_page_size_labels(output_dir: str) -> None:
 
     Args:
         output_dir: Root of the generated site.
+        files: Only these files (the pages Sonne rendered); every .html file
+            when None. HTML copied from static/ is the author's own, and was
+            changed by the label (B116).
     """
-    for root, _dirs, files in os.walk(output_dir):
-        for filename in files:
+    for path in _html_files(output_dir, files):
+        _label_file(path, output_dir)
+
+
+def _html_files(output_dir: str, files: Optional[Iterable[str]]) -> Iterator[str]:
+    if files is not None:
+        yield from (path for path in files if path.endswith(".html") and os.path.isfile(path))
+        return
+    for root, _dirs, names in os.walk(output_dir):
+        for filename in names:
             if filename.endswith(".html"):
-                _label_file(os.path.join(root, filename), output_dir)
+                yield os.path.join(root, filename)
 
 
 def _label_file(html_path: str, output_dir: str) -> None:

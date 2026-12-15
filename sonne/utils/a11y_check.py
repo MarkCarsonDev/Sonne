@@ -11,12 +11,15 @@ them is a floor, not a certificate.
 
 import os
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from bs4 import BeautifulSoup
 from bs4.element import Tag
+
+from sonne.utils.html_parsing import parse_html
 
 # Input types that need no label: not user-editable, or labelled by value/alt.
 UNLABELLED_INPUT_TYPES = {"hidden", "submit", "reset", "button", "image"}
@@ -70,26 +73,30 @@ class AccessibilityReport:
         )
 
 
-def check_output_dir(output_dir: str) -> AccessibilityReport:
+def check_output_dir(output_dir: str, files: Optional[Iterable[str]] = None) -> AccessibilityReport:
     """Check every .html file under output_dir.
 
     Args:
         output_dir: Root of the generated site.
+        files: Only these files (the pages Sonne rendered); every .html file
+            when None. HTML copied from static/ is not Sonne's to fail a
+            build over (B116).
 
     Returns:
         The report; pages without findings are omitted from report.pages.
     """
     pages: dict[str, list[Finding]] = {}
     checked = 0
-    for root, _dirs, files in os.walk(output_dir):
-        for filename in sorted(files):
-            if not filename.endswith(".html"):
-                continue
-            path = Path(root, filename)
+    if files is None:
+        candidates = sorted(Path(output_dir).rglob("*.html"))
+    else:
+        candidates = sorted(Path(path) for path in files if path.endswith(".html"))
+    for path in candidates:
+        if path.is_file():
             findings = check_html(path.read_text(encoding="utf-8", errors="replace"))
             checked += 1
             if findings:
-                pages[path.relative_to(output_dir).as_posix()] = findings
+                pages[Path(os.path.relpath(path, output_dir)).as_posix()] = findings
     return AccessibilityReport(dict(sorted(pages.items())), checked)
 
 
@@ -105,7 +112,7 @@ def check_html(html: str) -> list[Finding]:
                 "Check the template that renders it; an empty template writes an empty page.",
             )
         ]
-    soup = BeautifulSoup(html, "html.parser")
+    soup = parse_html(html)
     return (
         _missing_language(soup)
         + _missing_title(soup)

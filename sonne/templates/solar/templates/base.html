@@ -280,7 +280,7 @@
                 <nav class="site-nav" aria-label="Main">
                     <ul>
                         {% for item in site.nav %}
-                        <li><a href="{{ item.url }}"{% if page.url == item.url %} aria-current="page"{% endif %}>{{ item.text }}</a></li>
+                        <li><a href="{{ page_url(item.url) }}"{% if page.url == page_url(item.url) %} aria-current="page"{% endif %}>{{ item.text }}</a></li>
                         {% endfor %}
                     </ul>
                 </nav>

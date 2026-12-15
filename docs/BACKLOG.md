@@ -13,6 +13,10 @@ already implemented.
   Every post is scored against every other post, and `related_posts` stores
   whole post dicts (content included), which inflates what scripts get from
   `get_variable("all_blog_posts")`.
+- **`color_lab` error diffusion is per pixel in Python.** Its palette now
+  comes from a sample (B114), but diffusing a large static image still
+  takes seconds per megapixel. A vectorised or Pillow-based diffusion with
+  the LAB palette would fix it.
 
 ## Features
 
@@ -33,11 +37,9 @@ already implemented.
 
 ## Cleanup
 
-- **`Config.normalize_paths` creates directories** ([plan 06](plans/06-path-normalization.md)).
-  Something named "normalize" should only resolve paths; creating the
-  output and cache directories belongs to `SiteGenerator`.
 - **Showcase example** ([plan 14](plans/14-showcase-template-cleanup.md)).
-  Its nav hardcodes `.html` URLs and it sets no `url_style`. A test that
+  Its nav hardcodes `.html` URLs and it sets no `url_style`; the starters
+  now use `page_url()` for this (B106). A test that
   every starter template builds without warnings is also missing.
 
 ## Design
@@ -78,6 +80,18 @@ Changes to how Sonne is put together. None has a plan yet.
   definition or leave it out for good.
 - **Solar starter ships its own listing templates.** The other starters use
   the built-in ones.
+
+- **Hosting below a path.** Templates and Sonne link from the domain
+  root (`/css/style.css`, `/blog/...`), so a site served at
+  `user.github.io/repo/` breaks; `site.base_url` with a path only gets a
+  warning (B64). Supporting it means prefixing every root-relative URL
+  (pages, CSS `url()`, the feed, `dithering.js`), probably in the
+  single-parse HTML pipeline of plan 04.
+- **Content-image outputs are not cleaned up.** Stale rendered pages and
+  post images are removed after each build (`OutputManifest`), but files
+  the static copy and the content-image pipeline write are not tracked, so
+  a deleted static file or content image stays in the output until
+  `--clean`.
 
 ## Packaging
 

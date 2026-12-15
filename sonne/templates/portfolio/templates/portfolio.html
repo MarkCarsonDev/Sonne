@@ -33,7 +33,7 @@
         <div class="portfolio-grid">
             {% for project in projects %}
             <div class="portfolio-item" data-category="{{ project.category|lower }}">
-                <a href="{{ project.url }}" class="portfolio-link">
+                <a href="{{ page_url(project.url) }}" class="portfolio-link">
                     {% set cover = project.image or (project.gallery[0].url if project.gallery else none) %}
                     {% if cover %}
                     <div class="portfolio-img">

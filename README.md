@@ -73,7 +73,7 @@ my-site/
 
 Every `.md`, `.markdown`, `.html` and `.htm` file under `content/` becomes a page. Files and folders whose names start with a dot are skipped. Where a page is written, and how it is linked, depends on [`url_style`](#url-styles-and-environments).
 
-A page can start with front matter: YAML between `---` lines, or JSON between `;;;` lines.
+A page can start with front matter: YAML between `---` lines, or JSON between `;;;` lines. Front matter that cannot be read is a build error, and the file is not published.
 
 ```markdown
 ---
@@ -101,7 +101,7 @@ Markdown is converted with Python-Markdown and these extensions: tables, fenced 
 
 ### Blog posts
 
-Markdown files under `content/blog/` (see `blog.directory`) are posts.
+Markdown files (`.md`, `.markdown`, in any case) under `content/blog/` (see `blog.directory`) are posts. Files in folders whose names start with a dot are skipped.
 
 ```markdown
 ---
@@ -124,7 +124,7 @@ Post content here.
 | `date` | Publish date, `YYYY-MM-DD`. Without it, Sonne uses a `YYYY-MM-DD-` prefix in the file name, then the file's creation time. |
 | `modified` | Last-edited date. Default: the file's modification time. |
 | `author` | Default: `site.author`. |
-| `slug` | URL slug. Default: made from the title, or from the file name without its date prefix. |
+| `slug` | URL slug. Default: made from the title, or from the file name without its date prefix. When two posts would get the same URL, the newer one gets `-2` (then `-3`, ...) and the build warns. |
 | `tags`, `categories` | A list, or one string separated by commas or spaces. Names that differ only in case share one page. |
 | `excerpt` | Summary used in listings and the feed. `description` works too. Default: the first `blog.excerpt_length` characters of the text. |
 | `draft` | `true` leaves the post out. So does putting the file in a `_drafts` folder inside the blog directory. `blog.include_drafts` publishes both. |
@@ -134,7 +134,7 @@ Post content here.
 | `cover_crop`, `cover_rotate` | Crop the cover to a ratio (`16:9`) or rotate it clockwise by a number of degrees. |
 | `jinja` | As for pages. |
 
-A post's URL is the blog directory plus `blog.url_pattern`, which may use `{year}`, `{month}`, `{day}` and `{slug}`. With the defaults, `content/blog/2025-04-01-my-post.md` is published at `/blog/2025/04/01/my-blog-post`.
+A post's URL is the blog directory plus `blog.url_pattern`, which may use `{year}`, `{month}`, `{day}` and `{slug}`, with or without format specs (`{month:02d}`; `{month}` is already zero-padded). Slashes at either end are ignored. With the defaults, `content/blog/2025-04-01-my-post.md` is published at `/blog/2025/04/01/my-blog-post`.
 
 Sonne also generates:
 
@@ -144,7 +144,9 @@ Sonne also generates:
 | One tag or category | `/blog/tags/<slug>`, `/blog/categories/<slug>` | `tag.html`, `category.html` |
 | All tags or categories | `/blog/tags`, `/blog/categories` | `tags.html`, `categories.html` |
 | Year, month and day archives | `/blog/2025`, `/blog/2025/04`, `/blog/2025/04/01` | `archive.html` |
-| RSS feed | `/feed.xml` | none |
+| RSS feed | `/feed.xml` (`blog.rss.path`) | none |
+
+With the blog enabled, these pages are written even before there are posts, so links to them always work.
 
 A site that has no template of one of these names gets Sonne's [built-in one](#built-in-templates).
 
@@ -186,7 +188,7 @@ This site has {{ all_blog_posts | length }} posts.
 
 Sonne handles images in three places. Remote images and SVGs are never processed.
 
-**`static/images/`.** Each image is published at its own URL: `static/images/logo.png` is `/images/logo.png`. With dithering on, a dithered PNG is written to `/images/dithered/logo.png`.
+**`static/images/`.** Each image is published at its own URL: `static/images/logo.png` is `/images/logo.png`. With dithering on, a dithered PNG is written to `/images/dithered/logo.png`. When images in one folder share a name (`logo.jpg`, `logo.png`), the extension joins the dithered name: `dithered/logo-jpg.png`.
 
 **Images under `content/`.** Each image is written to `/assets/images/` at every width in `images.sizes` and in every format in `images.formats`, named `<name>_<width>_original.<format>`. With dithering on, dithered copies named `<name>_<width>.<format>` are added for `images.dither_sizes` and `images.dither_formats`. With the default settings, `content/photos/boat.jpg` gives:
 
@@ -199,7 +201,7 @@ Sonne handles images in three places. Remote images and SVGs are never processed
 
 Images are never enlarged, and an animated GIF becomes a single frame. Files are named by the image's file name alone. When two images have the same file name, the second gets its folder in the name as well (`content/trips/boat.jpg` becomes `trips-boat_400.webp`) and the build warns; give the files different names to choose the names yourself.
 
-**Images in a blog post.** An image a post refers to by a relative path (`![A boat](boat.jpg)`) is copied next to the published post, at most `images.blog_original_max_width` wide. With dithering on, a dithered PNG goes to `dithered/boat.png` beside it, at most `images.blog_dithered_max_width` wide, and the image is shown in a `<figure>` with a caption and a "view original" button. The caption is the image's title, or its alt text. The title can also carry transforms after a `|`:
+**Images in a blog post.** An image a post refers to by a relative path (`![A boat](boat.jpg)`, a reference-style image or an `<img>` tag; `my%20pic.png` finds `my pic.png`) is copied next to the published post (with `url_style: html`, into a folder named after the post), linked from the site root, at most `images.blog_original_max_width` wide. With dithering on, a dithered PNG goes to `dithered/boat.png` beside it, at most `images.blog_dithered_max_width` wide, and the image is shown in a `<figure>` with a caption and a "view original" button. The caption is the image's title, or its alt text. The title can also carry transforms after a `|`:
 
 ```markdown
 ![A boat](boat.jpg "Leaving the harbour | crop=16:9 rotate=90")
@@ -217,6 +219,7 @@ On a regular page, refer to an image by its published URL (`/images/logo.png`, `
 - Each of those images gets a button that switches it to the original. Blog post figures have their "view original" button.
 - Pages load `/css/dithering.css` and `/js/dithering.js`. The build adds them to any page that does not link them already.
 - References outside `<img>` tags, such as CSS `url()`, `og:image` and the feed, keep pointing at the original.
+- Transparent images stay transparent; their JPEG copies are put on white.
 
 Visitors can also choose to always see the originals; see [Dithered images and the "original images" setting](#dithered-images-and-the-original-images-setting).
 
@@ -234,7 +237,7 @@ Templates are Jinja2 files in `templates/`. A template gets:
 | `data` | [Data files and script variables](#data-files). |
 | `all_pages`, `all_blog_posts`, `tags`, `categories` | [Pages and posts](#pages-and-posts). |
 
-Files in `static/` are copied to the root of the output, so `static/css/main.css` is linked as `/css/main.css`.
+Files in `static/` are copied to the root of the output, so `static/css/main.css` is linked as `/css/main.css`. Dot-files such as `.well-known/`, `.nojekyll` and `.htaccess` are copied too, and folders that are symbolic links are followed; only version-control and OS clutter (`.git`, `.gitignore`, `.DS_Store`, `Thumbs.db`, `._*`) is left out.
 
 A small base template and page template:
 
@@ -288,6 +291,7 @@ On a post, `page` is the post's front matter plus the keys below. Where a front 
 | `prev_post`, `next_post` | The next newer and next older post, each with `title` and `url`, or nothing at either end. |
 | `related_posts` | Up to three posts, ranked by shared tags. |
 | `cover_img`, `cover_alt` | As written in the front matter. |
+| `cover_url`, `cover_dithered_url` | Root-relative URLs of the published cover and its dithered copy. Use these in templates: they work on the post and on listing pages. |
 | `cover_img_dithered`, `cover_img_original` | Paths of the published cover, relative to the post, when the cover is a file beside the post. |
 | `metadata` | The post's front matter as written. |
 
@@ -323,6 +327,8 @@ Use these functions for links to blog pages. They follow `blog.directory` and `u
 | `tag_url("name")`, `tag_url()` | A tag's page, or the list of all tags. |
 | `category_url("name")`, `category_url()` | A category's page, or the list of all categories. |
 | `archive_url(2025)`, `archive_url(2025, 4)`, `archive_url(2025, 4, 1)` | A year, month or day archive. |
+| `feed_url()` | The RSS feed, or an empty string when no feed is written: `{% if feed_url() %}<link rel="alternate" ...>{% endif %}`. |
+| `page_url("/about")` | A content page in the site's `url_style` (`/about`, `/about/` or `/about.html`), however the link spells it; a `?query` or `#fragment` is kept. Use it for navigation, so links work in every URL style. A path that is no page is formatted for the URL style. |
 
 `dithering_enabled` is `true` when `images.dither` is on.
 
@@ -330,7 +336,7 @@ Use these functions for links to blog pages. They follow `blog.directory` and `u
 |--------|--------|
 | `slugify` | The slug Sonne uses in URLs: `{{ "Q&A Night" \| slugify }}` is `qa-night`. |
 | `date` | A date formatted with a `strftime` pattern: `{{ page.date \| date("%d %b %Y") }}`. |
-| `markdown` | Markdown text converted to HTML. |
+| `markdown` | Markdown text converted to HTML (not escaped again). |
 | `word_count` | The number of words. |
 | `truncate_words` | The first 30 words, or `truncate_words(n)`. |
 | `process_image` | An `<img>` tag: `{{ "/images/logo.png" \| process_image("Logo") }}`. |
@@ -376,7 +382,9 @@ A section index can list its pages without a script:
 
 ### Data scripts
 
-Every `*.py` file directly in `scripts/` runs on each build, in alphabetical order, after posts and pages have been collected and before anything is rendered. Files whose names start with `_` are skipped; use them for shared helpers. Scripts are trusted code: see [Security](#security).
+Every `*.py` file directly in `scripts/` runs on each build, in alphabetical order, after posts and pages have been collected and before anything is rendered. Files whose names start with `_` are skipped; use them for shared helpers, imported as `from _helpers import ...`. Scripts are trusted code: see [Security](#security).
+
+A script that raises an error, or calls `sys.exit()` with a non-zero status, fails the build (exit status 1) after the other scripts and the pages have run. `sys.exit(0)` ends just that script.
 
 ```python
 # scripts/team.py
@@ -436,7 +444,7 @@ sonne_var(
 )
 ```
 
-The functions work only while Sonne runs the script. Called anywhere else, for example when you run the script with plain `python`, they raise `RuntimeError`. Older scripts that use the same names without importing them keep working.
+The functions work only while Sonne runs the script, including in threads the script starts. Called anywhere else, for example when you run the script with plain `python`, they raise `RuntimeError`. Older scripts that use the same names without importing them keep working.
 
 #### Footer script
 
@@ -502,7 +510,7 @@ Every key Sonne understands, with its default. Nested keys are written with dots
 | Key | Default | Description |
 |-----|---------|-------------|
 | `site.title` | `My Sonne Site` | Site title. A mapping with a `text` key is also accepted. |
-| `site.base_url` | `http://localhost` | Absolute base URL of the deployed site (used for RSS feed links). |
+| `site.base_url` | `http://localhost` | Absolute base URL of the deployed site (used for RSS feed links). Serve the site at the domain root: links start at `/`, so a base URL with a path (`https://user.github.io/repo/`) gets a warning. |
 | `site.description` | `A site built with Sonne` | Site description for meta tags and the feed. |
 | `site.author` | `Sonne User` | Default author. |
 | `site.keywords` | `[]` | SEO keywords. |
@@ -591,8 +599,8 @@ Relative to the site directory unless absolute.
 | `environment` | `prod` | Selects the `url_style` entry. `--dev` sets `dev`, and custom names work when `url_style` has an entry for them. |
 | `url_style.prod` | `clean` | URL style in `prod`: `clean`, `html` or `directory` (see [URL styles and environments](#url-styles-and-environments)). `url_style` may also be a single style for every environment. |
 | `url_style.dev` | `directory` | URL style in `dev`. |
-| `build.show_page_size` | `false` | Add a note with the page's weight after the content of every generated page. |
-| `build.accessibility_checks` | `warn` | Check generated pages for machine-detectable accessibility failures: `warn` reports them, `error` also fails the build (for CI), `off` skips the checks. See [Accessibility](#accessibility). |
+| `build.show_page_size` | `false` | Add a note with the page's weight after the content of every page Sonne renders (HTML copied from `static/` is left as it is). |
+| `build.accessibility_checks` | `warn` | Check the pages Sonne renders (not HTML copied from `static/`) for machine-detectable accessibility failures: `warn` reports them, `error` also fails the build (for CI), `off` skips the checks. See [Accessibility](#accessibility). |
 | `build.incremental` | none | Deprecated: has no effect and will be removed (every build is a full build). |
 | `build.show_progress` | none | Deprecated: has no effect and will be removed; use `sonne build --no-progress`. |
 | `build.statistics` | none | Deprecated: has no effect and will be removed; use `sonne build --perf` for the build report. |
@@ -631,7 +639,7 @@ sonne build [-p PATH] [-c CONFIG] [--clean] [--skip-images] [--skip-cache]
 
 - `-p, --path`: site directory (default: the current directory)
 - `-c, --config`: path to the config file
-- `--clean`: empty the output directory first
+- `--clean`: empty the output directory first (a `.git` folder in it is kept)
 - `--skip-images`: skip image processing
 - `--skip-cache`: ignore the image cache and reprocess every image
 - `--dev`: build the `dev` environment
@@ -639,6 +647,16 @@ sonne build [-p PATH] [-c CONFIG] [--clean] [--skip-images] [--skip-cache]
 - `--perf`: print a performance report after the build
 - `--a11y-strict`: fail the build on accessibility issues, as with `build.accessibility_checks: error`
 - `-y, --yes`: continue when templates have errors, without asking (for CI)
+
+The build exits with status 1 if the config file cannot be read or if any
+page failed to render (for example a template the page names does not
+exist). Failed pages are still written, so `sonne serve` shows the error.
+
+Every build removes what the previous build rendered and this one did not
+(deleted pages, posts made drafts again, unused tag pages), so `--clean` is
+rarely needed. Files Sonne did not render are left alone. `paths.output`
+must be a folder of its own: the site folder, a folder containing it, or a
+source folder is refused.
 
 ### `sonne serve`
 
@@ -752,7 +770,7 @@ location / {
 }
 ```
 
-Set `site.base_url` to the deployed address; the RSS feed's links are built from it.
+Set `site.base_url` to the deployed address; the RSS feed's links are built from it. Sonne's links start at the domain root (`/about`), so the site must be served at the root of its domain, not below a path such as a GitHub project page (`user.github.io/repo/`).
 
 ## Security
 

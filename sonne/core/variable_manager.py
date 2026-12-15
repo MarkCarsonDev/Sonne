@@ -300,16 +300,49 @@ class VariableManager:
             logger.error(f"Error running data scripts from {self.scripts_dir}: {e}")
 
     def _run_data_scripts(self) -> None:
-        """Run each data script; a failing script is logged and skipped."""
-        for script_path in self.data_script_paths():
-            logger.info(f"  Script: {script_path.name}")
-            try:
-                self._run_timed_script(script_path)
-            except Exception as e:
-                logger.error(
-                    f"Error running script {script_path}: {e}",
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
+        """Run each data script; a failing script is a build error, and the rest still run.
+
+        The scripts folder is importable while they run, so scripts can
+        share code through ``scripts/_*.py`` helpers (B74); helpers are
+        dropped from sys.modules afterwards, so the next build sees edits
+        and another site's same-named helper is never reused.
+        """
+        scripts_dir = str(Path(self.scripts_dir).resolve()) if self.scripts_dir else ""
+        _forget_modules_under(scripts_dir)
+        # Appended, not prepended: a helper must not shadow the standard library.
+        sys.path.append(scripts_dir)
+        # No bytecode: a helper edited within the same second as its cached
+        # .pyc (same size) would otherwise run stale, and the site's scripts
+        # folder gets no __pycache__.
+        wrote_bytecode = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            for script_path in self.data_script_paths():
+                logger.info(f"  Script: {script_path.name}")
+                self._run_script_reporting_errors(script_path)
+        finally:
+            sys.dont_write_bytecode = wrote_bytecode
+            sys.path.remove(scripts_dir)
+            # Nor may they reach the next site built in this process.
+            _forget_modules_under(scripts_dir)
+
+    def _run_script_reporting_errors(self, script_path: Path) -> None:
+        try:
+            self._run_timed_script(script_path)
+        except SystemExit as e:
+            # sys.exit() ends this script, not the build (B73).
+            if e.code in (None, 0):
+                logger.info(f"  {script_path.name} exited early (sys.exit)")
+            else:
+                self._script_error(f"Script {script_path} exited with {e.code!r}")
+        except Exception as e:
+            self._script_error(f"Error running script {script_path}: {e}")
+
+    def _script_error(self, message: str) -> None:
+        """Log a failed data script as a build error: its data is missing from pages."""
+        logger.error(message, exc_info=logger.isEnabledFor(logging.DEBUG))
+        if self.stats:
+            self.stats.errors.append(message)
 
     def _run_timed_script(self, script_path: Path) -> None:
         started = time.perf_counter()
@@ -339,6 +372,10 @@ class VariableManager:
         sys.modules[module_name] = module
         with running_script(hooks):
             spec.loader.exec_module(module)
+
+    def script_hooks(self) -> ScriptHooks:
+        """This build's script API, for script_api.active_build()."""
+        return self._script_hooks()
 
     def _script_hooks(self) -> ScriptHooks:
         """This build's implementation of the script API (see sonne.script_api)."""
@@ -468,6 +505,8 @@ class VariableManager:
                 self._mark_footer_html_safe()
                 logger.debug(f"Loaded footer script: {footer_path}")
                 return
+            except SystemExit as e:  # ends the footer script, not the build (B73)
+                logger.error(f"Footer script {footer_path} exited with {e.code!r}")
             except Exception as e:
                 logger.error(f"Error running footer script at {footer_path}: {e}")
         logger.debug("No footer.py script found")
@@ -611,6 +650,16 @@ class VariableManager:
         )
 
 
+def _forget_modules_under(directory: str) -> None:
+    """Drop imported modules whose file is inside directory (script helpers)."""
+    if not directory:
+        return
+    for name, module in list(sys.modules.items()):
+        module_file = getattr(module, "__file__", None)
+        if module_file and os.path.dirname(os.path.abspath(module_file)) == directory:
+            del sys.modules[name]
+
+
 def _parse_data_file(file_path: str) -> Any:
     """Parse a JSON, YAML or CSV file (CSV as a list of row dicts).
 
@@ -619,7 +668,9 @@ def _parse_data_file(file_path: str) -> Any:
         other extension.
     """
     ext = Path(file_path).suffix.lower()
-    with open(file_path, encoding="utf-8") as f:
+    # utf-8-sig: Excel's "CSV UTF-8" export and Windows editors add a byte
+    # order mark, which would otherwise end up in the first column's name.
+    with open(file_path, encoding="utf-8-sig") as f:
         if ext == ".json":
             return json.load(f)
         if ext in (".yaml", ".yml"):

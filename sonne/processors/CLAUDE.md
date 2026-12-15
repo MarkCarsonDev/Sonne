@@ -27,9 +27,11 @@
   `config.get('a', 'b', default=X)`. A positional default is silently
   treated as another key segment and returns None (this disabled static
   image dithering entirely for a long time).
-- **BeautifulSoup**: always `BeautifulSoup(html, 'html.parser')` — parser
-  choice affects output; lxml/html5lib normalize markup differently and are
-  not dependencies.
+- **BeautifulSoup**: always parse with `sonne.utils.html_parsing.parse_html`
+  (html.parser, with bare `&` in attribute values escaped first). A direct
+  `BeautifulSoup(html, 'html.parser')` turns `&center=` into `¢er=` on
+  Python 3.9-3.12 (B115). lxml/html5lib normalize markup differently and
+  are not dependencies.
 - **Slugs**: `sonne.utils.text.slugify` is used for post URLs, taxonomy
   pages, AND the Jinja `slugify` filter. They must stay identical or tag
   links 404 (three divergent implementations once did exactly that).
@@ -38,3 +40,15 @@
   helper. No CDATA, no hardcoded `+0000`.
   Full post bodies (`blog.rss.full_content`) go in `<content:encoded>` as
   escaped HTML with absolute URLs (`_feed_html`), not CDATA.
+- **Rendered outputs are recorded**: pages, posts, listing pages, feeds and
+  post images go through `BlogProcessor._write_page` / `_record_output`
+  (`SiteGenerator._record_output` for content pages) so the
+  `OutputManifest` can remove them once a later build stops rendering them
+  (B59). A new writer of rendered files must record them the same way, or
+  its leftovers are never cleaned up; an unrecorded file is never deleted.
+  Pass the source to `_write_page(path, text, source)`: two sources writing
+  one file warn (B104). Files the static copy writes are `keep()`-ed, never
+  removed. Page-size labels and a11y checks cover only recorded files.
+- **Post URLs are unique**: `_deduplicate_post_urls` gives clashing posts
+  `-2`, `-3` (oldest keeps its URL). `blog.url_pattern` expansion lives in
+  `sonne/utils/url_pattern.py` so `Config.validate` can use it too.

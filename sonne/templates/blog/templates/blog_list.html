@@ -20,7 +20,7 @@
             {% if post.cover_img %}
             <div class="post-thumbnail">
                 <a href="{{ post.full_url }}" tabindex="-1" aria-hidden="true">
-                    <img src="{{ post.cover_img }}" alt="">
+                    <img src="{{ post.cover_url or post.cover_img }}" alt="">
                 </a>
             </div>
             {% endif %}
