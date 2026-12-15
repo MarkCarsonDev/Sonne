@@ -375,11 +375,24 @@ class TestBlogUrlHelpers:
             "/journal/tags",
             "/journal/categories/general",
             "/journal/categories",
-            "/journal/2025/",
-            "/journal/2025/02/",
-            "/journal/2025/02/01/",
+            "/journal/2025",
+            "/journal/2025/02",
+            "/journal/2025/02/01",
         ]
         assert rendered.split("|") == [generator.config.format_url(url) for url in expected]
+
+    @pytest.mark.parametrize("url_style", ["clean", "directory", "html"])
+    def test_archive_links_lead_to_written_files(self, site_factory, builder, url_style):
+        """B98: with url_style html, archive_url gave /blog/2025/index.html for blog/2025.html."""
+        site = site_factory("blog", overlay="blog_site")
+        (site / "templates" / "helpers.html").write_text(
+            "{{ archive_url(2025) }}|{{ archive_url(2025, 2) }}", encoding="utf-8"
+        )
+        generator, out = builder(site, {("url_style",): url_style}, skip_images=True)
+        rendered = generator.template_processor.jinja_env.get_template("helpers.html").render()
+        for url in rendered.split("|"):
+            target = out / url.strip("/")
+            assert target.is_file() or (target / "index.html").is_file(), url
 
     @pytest.mark.parametrize("url_style", ["clean", "directory", "html"])
     def test_helpers_match_the_generated_page_urls(self, site_factory, builder, url_style):
@@ -637,3 +650,183 @@ class TestPostImageCache:
         builder(site, DITHER_ON)
 
         assert writes == ["_save_resized", "_save_dithered"]  # the error is reported again
+
+
+class TestTermSlugCollisions:
+    """B62: different tags that slugify alike ("C", "C++", "C#") share one page.
+
+    Changing slugify would move published tag URLs, so the merge stays; the
+    build now says which tags were merged.
+    """
+
+    POST = "---\ntitle: P{n}\ndate: 2025-01-0{n}\ntags: [{tags}]\n---\nhi\n"
+
+    def _site(self, site_factory, *tag_lists):
+        site = site_factory("blog")
+        for n, tags in enumerate(tag_lists, start=1):
+            (site / "content" / "blog" / f"p{n}.md").write_text(
+                self.POST.format(n=n, tags=tags), encoding="utf-8"
+            )
+        return site
+
+    def test_distinct_tags_sharing_a_slug_warn(self, site_factory, builder, caplog):
+        site = self._site(site_factory, '"C", "C++"', '"C#"')
+        builder(site)
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        collision = [w for w in warnings if "share the URL slug 'c'" in w]
+        assert len(collision) == 1
+        assert all(name in collision[0] for name in ("'C'", "'C++'", "'C#'"))
+
+    def test_case_variants_merge_quietly(self, site_factory, builder, caplog):
+        site = self._site(site_factory, '"Python"', '"python"')
+        builder(site)
+        assert not [r for r in caplog.records if "share the URL slug" in r.getMessage()]
+
+
+class TestUrlPattern:
+    """B97: common url_pattern values broke every post."""
+
+    @pytest.mark.parametrize(
+        "pattern,expected",
+        [
+            ("/{year}/{slug}/", "2025/p"),
+            ("{year}/{month:02d}/{slug}", "2025/03/p"),
+            ("{year}/{month}/{day}/{slug}", "2025/03/04/p"),
+            ("{year}/{month:d}-{slug}", "2025/3-p"),
+        ],
+    )
+    def test_patterns_expand_inside_the_blog_folder(self, pattern, expected):
+        from datetime import datetime
+
+        from sonne.utils.url_pattern import expand_url_pattern
+
+        assert expand_url_pattern(pattern, datetime(2025, 3, 4), "p") == expected
+
+    def test_leading_slash_pattern_builds_every_post(self, site_factory, builder):
+        site = site_factory("blog", overlay="blog_site")
+        generator, out = builder(site, {("blog", "url_pattern"): "/{year}/{slug}/"})
+        assert generator.stats.errors == []
+        assert (out / "blog" / "2025" / "hello-world" / "index.html").exists()
+
+    @pytest.mark.parametrize("pattern", ["{year}/{title}", "{month:q}/{slug}", "../{slug}"])
+    def test_validate_reports_bad_patterns(self, tmp_path, pattern):
+        from sonne.core.config import Config
+
+        cfg = Config(base_dir=str(tmp_path))
+        cfg.set("blog", "url_pattern", value=pattern)
+        assert any("blog.url_pattern" in problem for problem in cfg.validate())
+
+
+class TestPostFiles:
+    def test_markdown_suffixes_and_hidden_folders(self, site_factory, builder):
+        """B95: .markdown/.MD posts vanished; posts in .trash/ were published."""
+        site = site_factory("blog")
+        blog = site / "content" / "blog"
+        for name, title in (("a.markdown", "Jekyll Post"), ("b.MD", "Upper Post")):
+            (blog / name).write_text(f"---\ntitle: {title}\ndate: 2025-01-01\n---\nx\n", "utf-8")
+        (blog / ".trash").mkdir()
+        (blog / ".trash" / "old.md").write_text(
+            "---\ntitle: Trashed\ndate: 2025-01-01\n---\nx\n", encoding="utf-8"
+        )
+        generator, _ = builder(site)
+        titles = {post["title"] for post in generator.blog_processor.posts}
+        assert {"Jekyll Post", "Upper Post"} <= titles
+        assert "Trashed" not in titles
+
+    def test_same_day_posts_have_a_stable_order(self, site_factory, builder):
+        """B100: the order of same-date posts depended on the filesystem."""
+        site = site_factory("blog")
+        for name in ("zeta", "alpha", "mid"):
+            (site / "content" / "blog" / f"{name}.md").write_text(
+                f"---\ntitle: {name}\ndate: 2030-05-05\n---\nx\n", encoding="utf-8"
+            )
+        generator, _ = builder(site)
+        newest = [p["title"] for p in generator.blog_processor.posts[:3]]
+        assert newest == sorted(newest)
+
+    def test_excerpt_shows_characters_not_entities(self, site_factory, builder):
+        """B99: smarty quotes reached listing pages as &rsquo;."""
+        site = site_factory("blog")
+        (site / "content" / "blog" / "q.md").write_text(
+            '---\ntitle: Q\ndate: 2025-01-01\n---\nIt\'s "quoted" -- Q&A\n', encoding="utf-8"
+        )
+        generator, _ = builder(site)
+        post = next(p for p in generator.blog_processor.posts if p["title"] == "Q")
+        assert "&" not in post["excerpt"].replace("Q&A", "")
+        assert "It’s" in post["excerpt"]
+
+    def test_feed_path_with_a_leading_slash_stays_in_the_output(self, site_factory, builder):
+        """B96: blog.rss.path: /feed.xml wrote to the filesystem root."""
+        site = site_factory("blog", overlay="blog_site")
+        generator, out = builder(site, {("blog", "rss", "path"): "/feed.xml"})
+        assert (out / "feed.xml").exists()
+        assert generator.stats.errors == []
+
+    def test_feed_path_outside_the_output_is_an_error(self, site_factory, builder):
+        site = site_factory("blog", overlay="blog_site")
+        generator, _ = builder(site, {("blog", "rss", "path"): "../escaped.xml"})
+        assert any("rss" in e.lower() for e in generator.stats.errors)
+        assert not (site / "escaped.xml").exists()
+
+    def test_a_generator_can_build_twice(self, site_factory, builder):
+        """B101: a second generate() listed every post twice."""
+        site = site_factory("blog", overlay="blog_site")
+        generator, _ = builder(site)
+        count = len(generator.blog_processor.posts)
+        generator.generate()
+        assert len(generator.blog_processor.posts) == count
+
+    def test_post_errors_are_reported_once(self, site_factory, builder):
+        """B102: with no post collected, each post error was logged and counted twice."""
+        site = site_factory("blog")
+        for post in (site / "content" / "blog").glob("*.md"):
+            post.unlink()
+        (site / "content" / "blog" / "bad.md").write_text("---\ntitle: a: b\n---\n", "utf-8")
+        generator, _ = builder(site)
+        assert len(generator.stats.errors) == 1
+
+    def test_no_blog_folder_in_the_output_without_a_blog(self, site_factory, builder):
+        """B103: a site with the blog off got an empty blog/ folder."""
+        _, out = builder(site_factory("minimal"))
+        assert not (out / "blog").exists()
+
+
+class TestExplicitSlugs:
+    @pytest.mark.parametrize(
+        "slug,expected",
+        [("My-Post", "My-Post"), ("2020/notes", "2020/notes"), ("My Post! (v2)", "my-post-v2")],
+    )
+    def test_unsafe_slugs_are_slugified(self, site_factory, builder, slug, expected):
+        site = site_factory("blog")
+        (site / "content" / "blog" / "s.md").write_text(
+            f'---\ntitle: S\ndate: 2025-01-01\nslug: "{slug}"\n---\nhi\n', encoding="utf-8"
+        )
+        generator, _ = builder(site)
+        post = next(p for p in generator.blog_processor.posts if p["title"] == "S")
+        assert post["slug"] == expected
+
+
+class TestOutputCollisions:
+    """B104: blog pages overwrote each other without a warning."""
+
+    def test_posts_with_one_url_get_their_own(self, site_factory, builder):
+        site = site_factory("blog")
+        for n in (1, 2, 3):
+            (site / "content" / "blog" / f"w{n}.md").write_text(
+                f"---\ntitle: Weekly Notes\ndate: 2025-01-0{n}\n---\nnumber {n}\n", "utf-8"
+            )
+        generator, out = builder(site, {("blog", "url_pattern"): "{slug}"})
+        urls = sorted(
+            p["url"] for p in generator.blog_processor.posts if p["title"] == "Weekly Notes"
+        )
+        assert urls == ["weekly-notes", "weekly-notes-2", "weekly-notes-3"]
+        oldest = (out / "blog" / "weekly-notes" / "index.html").read_text("utf-8")
+        assert "number 1" in oldest
+
+    def test_a_post_replaced_by_a_listing_page_warns(self, site_factory, builder, caplog):
+        site = site_factory("blog")
+        (site / "content" / "blog" / "t.md").write_text(
+            "---\ntitle: Tags\ndate: 2025-01-01\ntags: [x]\n---\nhi\n", "utf-8"
+        )
+        builder(site, {("blog", "url_pattern"): "{slug}"})
+        assert "Page outputs collide" in caplog.text

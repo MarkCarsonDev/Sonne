@@ -12,7 +12,7 @@
     
     {% if page.cover_img %}
     <div class="post-cover">
-        <img src="{{ page.cover_img }}" alt="{{ page.cover_alt | default('') }}">
+        <img src="{{ page.cover_url or page.cover_img }}" alt="{{ page.cover_alt | default('') }}">
     </div>
     {% endif %}
     

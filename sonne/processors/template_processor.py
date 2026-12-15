@@ -8,6 +8,7 @@ import logging
 import os
 import re
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import PurePath
 from typing import Any, Callable, NoReturn, Optional
 
@@ -15,22 +16,30 @@ import jinja2
 import markdown
 import yaml
 from bs4 import BeautifulSoup, Tag
-from jinja2 import TemplateSyntaxError, UndefinedError
+from jinja2 import TemplateAssertionError, TemplateSyntaxError, UndefinedError
 from markupsafe import Markup
 
 from sonne.processors.blog_urls import BlogUrls
 from sonne.processors.dithered_images import DitheredImages
 from sonne.utils.build_stats import BuildStatistics
 from sonne.utils.constants import MARKDOWN_EXTENSIONS
-from sonne.utils.page_location import page_output_path, page_url
-from sonne.utils.path_utils import is_post_local_raster_image, validate_path_within_root
+from sonne.utils.html_parsing import parse_html
+from sonne.utils.page_location import canonical_page_path, page_output_path, page_url
+from sonne.utils.path_utils import (
+    is_post_local_raster_image,
+    split_url_suffix,
+    validate_path_within_root,
+)
 from sonne.utils.text import slugify
 
 logger = logging.getLogger("sonne")
 
+BYTE_ORDER_MARK = "\ufeff"
+
 # Python-Markdown extensions (parser plugins, not file suffixes).
+# No "meta": Sonne reads front matter itself, and meta would swallow body
+# lines that look like "Update: ..." as MultiMarkdown metadata (B66).
 MARKDOWN_PARSER_EXTENSIONS = [
-    "markdown.extensions.meta",
     "markdown.extensions.tables",
     "markdown.extensions.fenced_code",
     "markdown.extensions.toc",
@@ -42,7 +51,14 @@ MARKDOWN_PARSER_EXTENSIONS = [
     "markdown.extensions.sane_lists",
 ]
 
+# Jinja's compile error for a filter or test it does not know (yet).
+UNKNOWN_FILTER_OR_TEST = re.compile(r"No (filter|test) named ")
+
 TEMPLATE_EXTENSIONS = (".html", ".htm", ".xml", ".txt", ".j2", ".jinja2")
+
+
+class FrontMatterError(ValueError):
+    """A file's front matter cannot be parsed or is not a mapping."""
 
 
 def _load_yaml_front_matter(text: str) -> dict[str, Any]:
@@ -51,8 +67,13 @@ def _load_yaml_front_matter(text: str) -> dict[str, Any]:
 
 # (syntax name, pattern with (front matter, body) groups, parser)
 FRONT_MATTER_FORMATS = [
-    ("YAML", re.compile(r"^---\s*\n(.*?)\n---\s*\n(.*)$", re.DOTALL), _load_yaml_front_matter),
-    ("JSON", re.compile(r"^;;;\s*\n(.*?)\n;;;\s*\n(.*)$", re.DOTALL), json.loads),
+    # The closing delimiter may end the file (B65).
+    (
+        "YAML",
+        re.compile(r"^---\s*\n(.*?)\n---[ \t]*(?:\n|\Z)(.*)$", re.DOTALL),
+        _load_yaml_front_matter,
+    ),
+    ("JSON", re.compile(r"^;;;\s*\n(.*?)\n;;;[ \t]*(?:\n|\Z)(.*)$", re.DOTALL), json.loads),
 ]
 
 # Images under static/images/ are served from /images/. Rewrites apply to
@@ -118,6 +139,8 @@ class TemplateProcessor:
         self.stats: Optional[BuildStatistics] = None  # Injected by SiteGenerator
         # The images this build dithered; SiteGenerator shares the ImageProcessor's.
         self.dithered_images = DitheredImages()
+        # Canonical path -> URL of each content page (set_page_urls), for page_url().
+        self._page_urls: dict[str, str] = {}
         self.dithering_enabled = self.config.get("images", "dither", default=True)
         logger.info(f"Dithering enabled: {self.dithering_enabled}")
         # Bare names that moved under `data` (name -> where it is now); a
@@ -151,7 +174,7 @@ class TemplateProcessor:
         env.filters.update(
             {
                 "date": _format_date,
-                "markdown": _render_markdown,
+                "markdown": _markdown_filter,
                 "word_count": _word_count,
                 # Must be the canonical slugify the blog uses for post URLs
                 # and taxonomy pages, or template-built tag links 404.
@@ -177,10 +200,32 @@ class TemplateProcessor:
                 "tag_url": blog_urls.tag,
                 "category_url": blog_urls.category,
                 "archive_url": blog_urls.archive,
+                # The feed's URL, "" when there is none (B105).
+                "feed_url": blog_urls.feed,
+                # A content page's URL in the configured style, however the
+                # link names it: page_url('/about') is /about, /about/ or
+                # /about.html (B106).
+                "page_url": self.page_url,
             }
         )
         logger.info("Jinja environment initialized successfully")
         return env
+
+    def set_page_urls(self, urls: list[str]) -> None:
+        """The URLs of this build's content pages, for page_url()."""
+        self._page_urls = {canonical_page_path(url): url for url in urls}
+
+    def page_url(self, path: str) -> str:
+        """The URL of the content page at path, in the configured URL style.
+
+        Any spelling finds the page ("/about", "/about/", "/about.html");
+        a ?query or #fragment is kept. A path that is no content page (the
+        blog index, a file) is formatted for the URL style.
+        """
+        path = str(path)
+        target, suffix = split_url_suffix(path)
+        url = self._page_urls.get(canonical_page_path(target))
+        return url + suffix if url else self.config.format_url(path)
 
     def _image_markup(self, src, alt="Image", loading="lazy"):
         """Jinja ``process_image`` filter: an escaped <img> tag.
@@ -211,7 +256,9 @@ class TemplateProcessor:
         """
         templates_dir = self.paths.get("templates")
         if not templates_dir or not os.path.exists(templates_dir):
-            return ["Templates directory not found"]
+            # Supported: pages are then written without a template (B81).
+            logger.warning(f"Templates directory not found: {templates_dir}")
+            return []
         errors = [self._template_error(name) for name in _template_names(templates_dir)]
         return [error for error in errors if error]
 
@@ -219,6 +266,13 @@ class TemplateProcessor:
         """Error message for one template, or None if it loads and renders."""
         try:
             template = self.jinja_env.get_template(template_name)
+        except TemplateAssertionError as e:
+            if UNKNOWN_FILTER_OR_TEST.match(e.message or ""):
+                # Data scripts register filters and tests later in the build
+                # (sonne_filter); a name nobody registers fails at render (B80).
+                logger.debug(f"{template_name}: {e.message} (checked when rendering)")
+                return None
+            return f"{template_name}:{e.lineno}: Syntax error - {e.message}"
         except TemplateSyntaxError as e:
             return f"{template_name}:{e.lineno}: Syntax error - {e.message}"
         except Exception as e:
@@ -231,25 +285,40 @@ class TemplateProcessor:
             return f"{template_name}: Render error - {e!s}"
         return None
 
-    def extract_front_matter(self, content: str) -> tuple[dict[str, Any], str]:
+    def extract_front_matter(
+        self, content: str, source: str = "<content>"
+    ) -> tuple[dict[str, Any], str]:
         """Extract YAML (``---``) or JSON (``;;;``) front matter from content.
-
-        Front matter that fails to parse is logged and treated as absent.
 
         Args:
             content: Content string possibly containing front matter.
+            source: The file it came from, for the error message.
 
         Returns:
             Tuple of (front_matter, content_without_front_matter).
+
+        Raises:
+            FrontMatterError: The front matter does not parse, or is not a
+                mapping. Treating it as absent would publish the file and
+                ignore its settings, ``draft: true`` included (B65).
         """
+        # A byte order mark (Windows editors write one) would hide the
+        # opening "---" and publish the front matter, drafts included.
+        content = _strip_bom(content)
         for syntax, pattern, parse in FRONT_MATTER_FORMATS:
             match = pattern.match(content)
             if not match:
                 continue
             try:
-                return parse(match.group(1)), match.group(2)
-            except Exception as e:
-                logger.error(f"Error parsing {syntax} front matter: {e}")
+                front_matter = parse(match.group(1))
+            except (ValueError, yaml.YAMLError) as e:
+                raise FrontMatterError(f"Unreadable {syntax} front matter in {source}: {e}") from e
+            if not isinstance(front_matter, dict):
+                raise FrontMatterError(
+                    f"{syntax} front matter in {source} must be a mapping of keys and values, "
+                    f"not {type(front_matter).__name__}"
+                )
+            return front_matter, match.group(2)
         return {}, content
 
     def _warn_legacy_markers(self, content: str, source: str) -> None:
@@ -300,11 +369,11 @@ class TemplateProcessor:
     def render_content_jinja(self, content: str, context: dict[str, Any], source: str) -> str:
         """Render a content body through Jinja before markdown conversion.
 
-        Note: unlike .html templates, from_string templates are NOT
-        autoescaped (select_autoescape keys off the template name), so
-        HTML-bearing variables insert raw — the right semantic for markdown
-        source. Errors log and fall back to the unrendered content
-        (log-and-continue house style).
+        Content is not autoescaped, unlike .html templates: HTML-bearing
+        variables insert raw, the right semantic for Markdown source (B68;
+        select_autoescape also escapes strings by default, hence the overlay).
+        A failure is a build error; the page falls back to the unrendered
+        content so `sonne serve` still shows it (B67).
 
         Args:
             content: Raw content body (front matter already stripped).
@@ -315,9 +384,9 @@ class TemplateProcessor:
             Rendered content, or the original on error.
         """
         try:
-            return self.jinja_env.from_string(content).render(**context)
+            return self.jinja_env.overlay(autoescape=False).from_string(content).render(**context)
         except Exception as e:
-            logger.error(f"Jinja error in content {source}: {e}; rendering without Jinja")
+            self._build_error(f"Jinja error in content {source}: {e}; rendering without Jinja")
             return content
 
     def build_content_context(self, variables: dict[str, Any]) -> dict[str, Any]:
@@ -374,7 +443,7 @@ class TemplateProcessor:
             Tuple of (front_matter, html_content).
         """
         # Extract front matter
-        front_matter, content_without_front_matter = self.extract_front_matter(content)
+        front_matter, content_without_front_matter = self.extract_front_matter(content, source)
 
         self._warn_legacy_markers(content_without_front_matter, source)
 
@@ -424,7 +493,7 @@ class TemplateProcessor:
         Returns:
             HTML content with processed image tags.
         """
-        soup = BeautifulSoup(html_content, "html.parser")
+        soup = parse_html(html_content)
         img_tags = soup.find_all("img")
         logger.debug(f"Found {len(img_tags)} image tags to process for dithering")
         # Ids number every <img>, including skipped ones, so they stay stable.
@@ -461,6 +530,7 @@ class TemplateProcessor:
                 html_content,
                 variables,
                 page_factory=lambda: _with_page_variables(front_matter, variables),
+                template_named=_names_its_template(front_matter, variables),
             )
         else:
             page_html = _untemplated_page(front_matter, html_content, self._language())
@@ -509,7 +579,7 @@ class TemplateProcessor:
                 jinja_context=self.build_content_context(variables),
                 source=str(source_path),
             )
-        front_matter, html_content = self.extract_front_matter(content)
+        front_matter, html_content = self.extract_front_matter(content, str(source_path))
         # Blog posts also arrive here (pre-rendered, is_markdown=False, .md
         # source) and must not get a second Jinja pass.
         if _is_html_source_file(source_path):
@@ -588,8 +658,13 @@ class TemplateProcessor:
         html_content: str,
         variables: dict[str, Any],
         page_factory: Callable[[], dict[str, Any]],
+        template_named: bool = False,
     ) -> str:
         """Render the page through its template, falling back to bare HTML on errors.
+
+        A failed render, or a missing template the page named itself, is a
+        build error (BuildStatistics.errors). A missing default template is
+        not: a site without page.html gets plain pages.
 
         Args:
             template_name: Template to render.
@@ -598,6 +673,7 @@ class TemplateProcessor:
             variables: Variable scopes (``global``, ``site``).
             page_factory: Builds the template's ``page`` variable; called only
                 once the template has been found.
+            template_named: The page's front matter named the template.
         """
         try:
             template = self.jinja_env.get_template(template_name)
@@ -606,14 +682,30 @@ class TemplateProcessor:
             logger.debug(f"Rendered template {template_name}")
             self._count("templates_rendered")
             return rendered
-        except jinja2.TemplateNotFound:
-            logger.warning(f"Template not found: {template_name}")
+        except jinja2.TemplateNotFound as e:
             self._count("template_errors")
-            return _untemplated_page(front_matter, html_content, self._language())
+            message = f"Template not found: {template_name}"
+            if e.name != template_name:  # the page's template includes a missing one
+                message = f"Template {template_name} needs a missing template: {e.name}"
+            if template_named or e.name != template_name:
+                self._build_error(f"{message} ({_source_label(front_matter)})")
+            else:
+                logger.warning(message)
+            # Posts arrive pre-rendered: their title is in the page variables.
+            page = {**(variables.get("page") or {}), **front_matter}
+            return _untemplated_page(page, html_content, self._language())
         except Exception as e:
-            logger.error(f"Error rendering template {template_name}: {e}")
             self._count("template_errors")
+            self._build_error(
+                f"Error rendering template {template_name} ({_source_label(front_matter)}): {e}"
+            )
             return _error_page(e, html_content, self._language())
+
+    def _build_error(self, message: str) -> None:
+        """Log an error that makes the build fail (see BuildStatistics.errors)."""
+        logger.error(message)
+        if self.stats:
+            self.stats.errors.append(message)
 
     def _language(self) -> str:
         """The site's language for pages Sonne builds itself (site.language, else "en")."""
@@ -654,7 +746,7 @@ class TemplateProcessor:
         """
         if not self.dithering_enabled:
             return html_content
-        soup = BeautifulSoup(html_content, "html.parser")
+        soup = parse_html(html_content)
         for img in soup.find_all("img"):
             self._mark_if_dithered(img)
         _ensure_stylesheet_link(soup, DITHERING_STYLESHEET_URL)
@@ -668,7 +760,7 @@ class TemplateProcessor:
         src = _attribute_text(img, "src")
         if not src.startswith("/") or src.startswith("//"):
             return
-        path, suffix = _split_url_suffix(src)
+        path, suffix = split_url_suffix(src)
         pair = self.dithered_images.pair_for(path)
         if pair is None:
             return
@@ -776,20 +868,47 @@ def _ensure_script(soup: BeautifulSoup, src: str) -> None:
     _ensure_body(soup).append(soup.new_tag("script", attrs={"src": src, "defer": ""}))
 
 
-def _split_url_suffix(url: str) -> tuple[str, str]:
-    """``/a.png?v=2#x`` -> (``/a.png``, ``?v=2#x``)."""
-    split = re.search(r"[?#]", url)
-    return (url[: split.start()], url[split.start() :]) if split else (url, "")
+def _strip_bom(text: str) -> str:
+    """text without a leading UTF-8 byte order mark."""
+    return text[1:] if text.startswith(BYTE_ORDER_MARK) else text
 
 
 def _format_date(value, fmt="%B %d, %Y") -> str:
-    """Jinja ``date`` filter."""
+    """Jinja ``date`` filter.
+
+    Dates YAML or JSON left as text are parsed when they are ISO dates
+    ("2025-04-01", "2025-04-01T10:00"); other text ("January 2025") is shown
+    as written rather than failing the page (B70).
+    """
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return value
+    if not hasattr(value, "strftime"):
+        return "" if value is None else str(value)
     return value.strftime(fmt)
+
+
+def _heading_slug(value: str, separator: str) -> str:
+    """Heading ids use the one canonical slugify (B72), like tag pages and the filter."""
+    return slugify(value)
+
+
+# Settings for the extensions above.
+MARKDOWN_EXTENSION_CONFIGS = {"markdown.extensions.toc": {"slugify": _heading_slug}}
 
 
 def _render_markdown(text: str) -> str:
     """Convert Markdown to HTML with Sonne's extension set."""
-    return markdown.markdown(text, extensions=MARKDOWN_PARSER_EXTENSIONS)
+    return markdown.markdown(
+        text, extensions=MARKDOWN_PARSER_EXTENSIONS, extension_configs=MARKDOWN_EXTENSION_CONFIGS
+    )
+
+
+def _markdown_filter(text) -> Markup:
+    """Jinja ``markdown`` filter: rendered HTML, marked safe so it is not escaped (B69)."""
+    return Markup(_render_markdown(str(text)))
 
 
 def _word_count(text: str) -> int:
@@ -821,6 +940,20 @@ def _with_page_variables(front_matter: dict[str, Any], variables: dict[str, Any]
     for key, value in variables.get("page", {}).items():
         front_matter.setdefault(key, value)
     return front_matter
+
+
+def _names_its_template(front_matter: dict[str, Any], variables: dict[str, Any]) -> bool:
+    """Whether the page or post chose its template in its own front matter."""
+    if "template" in front_matter:
+        return True
+    page = variables.get("page")
+    metadata = page.get("metadata") if isinstance(page, dict) else None
+    return isinstance(metadata, dict) and "template" in metadata
+
+
+def _source_label(front_matter: dict[str, Any]) -> str:
+    """The page's source file for messages, else its title."""
+    return str(front_matter.get("source_path") or front_matter.get("title") or "generated page")
 
 
 def _untemplated_page(front_matter: dict[str, Any], html_content: str, language: str) -> str:

@@ -7,7 +7,7 @@
     <meta name="description" content="{{ page.description | default(site.description) }}">
     <link rel="stylesheet" href="/css/style.css">
     {% if dithering_enabled %}<link rel="stylesheet" href="/css/dithering.css">{% endif %}
-    <link rel="alternate" type="application/rss+xml" title="{{ site.title }} Feed" href="/feed.xml">
+    {% if feed_url() %}<link rel="alternate" type="application/rss+xml" title="{{ site.title }} Feed" href="{{ feed_url() }}">{% endif %}
 </head>
 <body>
     <a class="skip-link" href="#main">Skip to content</a>
@@ -28,8 +28,8 @@
                 
                 <ul class="nav-menu" id="site-menu">
                     {% for item in site.nav %}
-                    <li class="nav-item{% if page.url == item.url %} active{% endif %}">
-                        <a href="{{ item.url }}" class="nav-link"{% if page.url == item.url %} aria-current="page"{% endif %}>{{ item.text }}</a>
+                    <li class="nav-item{% if page.url == page_url(item.url) %} active{% endif %}">
+                        <a href="{{ page_url(item.url) }}" class="nav-link"{% if page.url == page_url(item.url) %} aria-current="page"{% endif %}>{{ item.text }}</a>
                     </li>
                     {% endfor %}
                 </ul>
@@ -53,7 +53,7 @@
                     <h2 class="footer-heading" id="footer-nav-heading">Navigation</h2>
                     <ul>
                         {% for item in site.nav %}
-                        <li><a href="{{ item.url }}">{{ item.text }}</a></li>
+                        <li><a href="{{ page_url(item.url) }}">{{ item.text }}</a></li>
                         {% endfor %}
                     </ul>
                 </nav>

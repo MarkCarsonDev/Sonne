@@ -4,32 +4,38 @@ Handles parsing, rendering, and generating blog posts and related pages.
 """
 
 import heapq
+import html
 import json
 import logging
 import math
 import os
 import re
-import shutil
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
-from urllib.parse import urljoin
+from urllib.parse import quote, unquote, urljoin
 from xml.sax.saxutils import escape
-
-from bs4 import BeautifulSoup
 
 from sonne.processors.blog_urls import BlogUrls
 from sonne.utils.build_stats import BuildStatistics
+from sonne.utils.constants import MARKDOWN_EXTENSIONS
+from sonne.utils.file_utils import copy_file
+from sonne.utils.html_parsing import parse_html
+from sonne.utils.output_manifest import OutputManifest
 from sonne.utils.path_utils import (
+    URL_SCHEME,
     is_post_local_raster_image,
     normalize_web_path,
+    sorted_paths,
+    split_url_suffix,
     strip_relative_prefix,
     validate_path_within_root,
 )
 from sonne.utils.text import slugify
+from sonne.utils.url_pattern import expand_url_pattern
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -64,7 +70,6 @@ MONTH_NAMES = (
 )
 
 MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
-HTML_IMAGE_SRC = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']')
 QUOTED_IMAGE_TITLE = re.compile(r'\s+"([^"]*)"')
 FILENAME_DATE_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2})-")
 # The closing fence must repeat the opening fence exactly. That is stricter
@@ -139,15 +144,17 @@ class BlogProcessor:
         self.variable_manager = variable_manager
         self.image_processor = image_processor
         self.stats: Optional[BuildStatistics] = None  # Injected by SiteGenerator
+        # Set per build by SiteGenerator: records every file rendered here.
+        self.output_manifest: Optional[OutputManifest] = None
 
         self.blog_dir = self.config.blog_directory()
         self.urls = BlogUrls(config)
         self.blog_content_dir = os.path.join(self.paths.get("content") or "", self.blog_dir)
         self.blog_output_dir = os.path.join(self.paths.get("output") or "", self.blog_dir)
-        os.makedirs(self.blog_output_dir, exist_ok=True)
 
         self.posts = []
         self.taxonomies = {taxonomy_type: {} for taxonomy_type in TAXONOMY_TYPES}
+        self._collected = False  # collect_post_metadata() ran for this build
         # Set per build by process_all_posts(): rewrite every post image.
         self._skip_image_cache = False
         self.url_style = self.config.get_url_style()
@@ -160,6 +167,10 @@ class BlogProcessor:
         by slug or tag.
         """
         logger.info("Collecting blog post metadata...")
+        # A generator may build more than once (library use): start afresh.
+        self.posts = []
+        self.taxonomies = {taxonomy_type: {} for taxonomy_type in TAXONOMY_TYPES}
+        self._collected = True
         if not os.path.exists(self.blog_content_dir):
             logger.debug(f"Blog directory does not exist: {self.blog_content_dir}")
             return
@@ -178,13 +189,13 @@ class BlogProcessor:
         self._skip_image_cache = skip_cache
         if not os.path.exists(self.blog_content_dir):
             logger.warning(f"Blog directory does not exist: {self.blog_content_dir}")
-            return
+        if not self._collected:  # not collected this build (direct use)
+            self.collect_post_metadata()
+        self._collected = False
         if not self.posts:
-            self._load_posts()
-            if not self.posts:
-                logger.info("No blog posts found")
-                return
-
+            logger.info("No blog posts found")
+        # With no posts too: the index, the tag and category indexes and the
+        # feed are linked from every page of the starters (B105).
         self._set_navigation_links()
         self._render_posts()
         self._generate_listing_pages()
@@ -199,6 +210,7 @@ class BlogProcessor:
         if not self.posts:
             return
         self.posts.sort(key=_post_sort_key, reverse=True)
+        self._deduplicate_post_urls()
         self._build_taxonomies()
         self.variable_manager.set("all_blog_posts", self.posts, "global")
         self.variable_manager.set("all_blog_posts", self.posts, "site")
@@ -206,19 +218,51 @@ class BlogProcessor:
     def _collect_posts(self) -> None:
         """Parse every post under the blog content directory."""
         blog_root = Path(self.blog_content_dir)
-        for file_path in blog_root.glob("**/*.md"):
-            # Relative parts only: a site stored under some folder named
-            # _drafts must still publish its posts.
-            if "_drafts" in file_path.relative_to(blog_root).parts and not self._include_drafts:
+        for file_path in sorted_paths(blog_root.glob("**/*")):
+            # Any Markdown suffix, in any case (.markdown is Jekyll's default),
+            # and nothing in hidden folders such as .trash/ (B95). Relative
+            # parts only: a site stored under some folder named _drafts or
+            # .sites must still publish its posts.
+            parts = file_path.relative_to(blog_root).parts
+            if file_path.suffix.lower() not in MARKDOWN_EXTENSIONS or not file_path.is_file():
+                continue
+            if any(part.startswith(".") for part in parts):
+                continue
+            if "_drafts" in parts and not self._include_drafts:
                 continue
             try:
                 post = self._parse_post(file_path)
             except Exception as e:
-                _log_error(f"Error parsing blog post {file_path}: {e}")
+                self._error(f"Error parsing blog post {file_path}: {e}")
                 continue
             if post:
                 self.posts.append(post)
                 logger.debug(f"Collected post: {post['title']} from {file_path}")
+
+    def _deduplicate_post_urls(self) -> None:
+        """Give posts whose URLs clash their own: "-2", "-3" after the slug (B104).
+
+        Posts sharing a title (with url_pattern "{slug}") or a slug would
+        write one page, and the last rendered would replace the others while
+        the index and feed list them all. The oldest post keeps its URL.
+        """
+        taken: set[str] = set()
+        for post in reversed(self.posts):  # oldest first
+            url, slug, suffix = post["url"], post["slug"], 1
+            while url in taken:
+                suffix += 1
+                slug = f"{post['slug']}-{suffix}"
+                url = self._post_url(post["date"], slug)
+            if url != post["url"]:
+                logger.warning(
+                    f"{post['source_path']}: another post already has the URL "
+                    f"{post['url']}; this one is published at {url}"
+                )
+                post["slug"], post["url"] = slug, url
+                post["full_url"] = self._format_url(
+                    "/" + os.path.join(self.blog_dir, url).replace("\\", "/")
+                )
+            taken.add(url)
 
     def _site_author(self) -> str:
         """The site-wide author, used when a post names none ('' if unset)."""
@@ -238,7 +282,9 @@ class BlogProcessor:
             Dictionary containing post data, or None if the post is a skipped draft.
         """
         raw_content = file_path.read_text(encoding="utf-8")
-        front_matter, html_content = self.template_processor.process_markdown(raw_content)
+        front_matter, html_content = self.template_processor.process_markdown(
+            raw_content, source=str(file_path)
+        )
         if front_matter.get("draft", False) and not self._include_drafts:
             logger.debug(f"Skipping draft post: {file_path}")
             return None
@@ -254,14 +300,14 @@ class BlogProcessor:
         # page.<key> like on a regular page; Sonne's keys below win.
         return {
             **front_matter,
-            "title": front_matter.get("title", "Untitled"),
+            "title": front_matter.get("title") or "Untitled",
             "date": date,
             "date_str": date.strftime("%Y-%m-%d"),
             "date_formatted": date.strftime("%B %d, %Y"),
             "date_posted": date.strftime("%B %d, %Y"),  # {{ page.date_posted }} in templates
             "modified": modified,
             "date_edited": modified.strftime("%B %d, %Y"),
-            "author": front_matter.get("author", self._site_author()),
+            "author": front_matter.get("author") or self._site_author(),
             "slug": slug,
             "url": url,
             "full_url": self._format_url("/" + os.path.join(self.blog_dir, url).replace("\\", "/")),
@@ -306,33 +352,31 @@ class BlogProcessor:
         """
         slug = _first_present(front_matter, "slug", "page_url")
         if slug:
-            return slug
+            return _safe_explicit_slug(str(slug), file_path)
         title = front_matter.get("title")
-        if title is None:
+        if not title:
             title = FILENAME_DATE_PREFIX.sub("", file_path.stem)
         return slugify(title)
 
     def _post_url(self, date: datetime, slug: str) -> str:
-        """Expand blog.url_pattern for a post, falling back to the default pattern."""
+        """Expand blog.url_pattern for a post, falling back to the default pattern.
+
+        The result is relative to the blog folder: slashes at either end are
+        dropped (B97), so "/{year}/{slug}/" means "{year}/{slug}".
+        """
         url_pattern = (
             self.config.get("blog", "url_pattern", default=DEFAULT_URL_PATTERN)
             or DEFAULT_URL_PATTERN
         )
-        placeholders = {
-            "year": date.year,
-            "month": f"{date.month:02d}",
-            "day": f"{date.day:02d}",
-            "slug": slug,
-        }
         try:
-            return url_pattern.format(**placeholders)
-        except (KeyError, IndexError) as e:
+            return expand_url_pattern(url_pattern, date, slug)
+        except (KeyError, IndexError, ValueError) as e:
             logger.error(
-                f"Invalid blog.url_pattern '{url_pattern}': unknown placeholder {e}. "
+                f"Invalid blog.url_pattern '{url_pattern}': {e}. "
                 "Supported placeholders: {year}, {month}, {day}, {slug}. "
                 "Falling back to the default pattern."
             )
-            return DEFAULT_URL_PATTERN.format(**placeholders)
+            return expand_url_pattern(DEFAULT_URL_PATTERN, date, slug)
 
     def _post_excerpt(self, front_matter: dict[str, Any], html_content: str) -> str:
         """Use the front-matter excerpt/description, or derive one from the content."""
@@ -363,13 +407,16 @@ class BlogProcessor:
             {display name: {"name", "slug", "posts"}}
         """
         terms_by_slug: dict[str, dict[str, Any]] = {}
+        spellings: dict[str, dict[str, str]] = {}  # slug -> {casefolded name: name}
         for post in self.posts:
             for term in post.get(taxonomy_type, []):
                 name = str(term)
                 slug = slugify(name)
+                spellings.setdefault(slug, {}).setdefault(" ".join(name.casefold().split()), name)
                 entry = terms_by_slug.setdefault(slug, {"name": name, "slug": slug, "posts": []})
                 if not entry["posts"] or entry["posts"][-1] is not post:
                     entry["posts"].append(post)
+        _warn_about_merged_terms(taxonomy_type, spellings)
         return {entry["name"]: entry for entry in terms_by_slug.values()}
 
     # Post rendering
@@ -422,9 +469,9 @@ class BlogProcessor:
         try:
             self._render_post_content_jinja(post)
         except Exception as e:
-            _log_error(f"Error rendering content Jinja for post {post.get('title', '?')}: {e}")
+            self._error(f"Error rendering content Jinja for post {post.get('title', '?')}: {e}")
         try:
-            output_dir = os.path.dirname(self._post_output_path(post))
+            output_dir = self._post_assets_dir(post)
         except ValueError:
             return  # path traversal; _get_output_path has logged it
         self._publish_post_images(post, output_dir)  # logs its own errors
@@ -432,22 +479,31 @@ class BlogProcessor:
     def _post_output_path(self, post: dict[str, Any]) -> str:
         return self._get_output_path(os.path.join(self.blog_dir, post["url"].rstrip("/")))
 
-    def _post_directory_url(self, post: dict[str, Any]) -> str:
-        """Site-root URL of the directory holding the post's page and images.
+    def _post_assets_dir(self, post: dict[str, Any]) -> str:
+        """The output folder for the images a post references: one per post.
 
-        That is the post URL itself for the clean and directory styles, but
-        its parent for the html style (/blog/2024/01/05/slug.html lives in
-        /blog/2024/01/05/).
+        That is the post's own folder for the clean and directory styles
+        (blog/2024/01/05/slug/), and a folder named after the page for the
+        html style (blog/2024/01/05/slug/ beside slug.html): posts of one day
+        share a folder there, and same-named images would overwrite each
+        other (B91).
         """
-        post_dir = os.path.dirname(self._post_output_path(post))
-        return "/" + Path(os.path.relpath(post_dir, self.paths["output"])).as_posix()
+        output_path = self._post_output_path(post)
+        if self.url_style == "html":
+            return os.path.splitext(output_path)[0]
+        return os.path.dirname(output_path)
+
+    def _post_directory_url(self, post: dict[str, Any]) -> str:
+        """Site-root URL of the folder holding the post's images (no trailing slash)."""
+        assets_dir = self._post_assets_dir(post)
+        return "/" + Path(os.path.relpath(assets_dir, self.paths["output"])).as_posix()
 
     def _render_timed_post(self, post: dict[str, Any]) -> None:
         started = time.perf_counter()
         try:
             self._render_post(post)
         except Exception as e:
-            _log_error(f"Error rendering blog post {post['title']}: {e}")
+            self._error(f"Error rendering blog post {post['title']}: {e}")
         finally:
             if self.stats:
                 self.stats.record_post(
@@ -460,10 +516,31 @@ class BlogProcessor:
             post["content"], False, post["source_path"], self._template_variables(post)
         )
         output_path = self._post_output_path(post)
-        _write_page(output_path, rendered)
+        self._write_page(output_path, rendered, post["source_path"])
         if self.stats:
             self.stats.blog_posts_processed += 1
         logger.debug(f"Rendered blog post: {post['title']} -> {output_path}")
+
+    def _error(self, message: str) -> None:
+        """Log an error that makes the build fail (see BuildStatistics.errors)."""
+        _log_error(message)
+        if self.stats:
+            self.stats.errors.append(message)
+
+    def _write_page(self, output_path: str, content: str, source: str) -> None:
+        """Write a rendered page or feed, and record it as this build's output.
+
+        Args:
+            output_path: The file to write.
+            content: Its text.
+            source: What it is rendered from, named in collision warnings.
+        """
+        _write_text(output_path, content)
+        self._record_output(output_path, source)
+
+    def _record_output(self, output_path: str, source: Optional[str] = None) -> None:
+        if self.output_manifest is not None:
+            self.output_manifest.record(output_path, source)
 
     def _render_post_content_jinja(self, post: dict[str, Any]) -> None:
         """Re-render a post's content with Jinja when enabled for the post.
@@ -561,9 +638,43 @@ class BlogProcessor:
                 if (image := self._publish_inline_image(post, image_ref, transforms, output_dir))
             ]
             self._update_figure_markup(post, published)
+            self._link_images_from_the_site_root(post, published)
             self._publish_cover_image(post, output_dir)
         except Exception as e:
-            _log_error(f"Error processing images for post {post.get('title', 'unknown')}: {e}")
+            self._error(f"Error processing images for post {post.get('title', 'unknown')}: {e}")
+
+    def _link_images_from_the_site_root(
+        self, post: dict[str, Any], images: list[_PublishedImage]
+    ) -> None:
+        """Point the post's links to its published images at root-relative URLs.
+
+        A relative "photo.jpg" only works where the browser's base is the
+        post's own folder; listing pages, hosts that serve /slug without a
+        redirect to /slug/, and html-style pages (whose images are in a
+        folder of their own) need the full path (B91).
+        """
+        if not images:
+            return
+        base = self._post_directory_url(post)
+        urls = {}
+        for image in images:
+            for rel_path in (image.rel_path, image.dithered_rel_path):
+                if rel_path:
+                    web_path = normalize_web_path(rel_path)
+                    urls[web_path] = f"{base}/{quote(web_path)}"
+        soup = parse_html(post["content"])
+        changed = False
+        for tag in soup.find_all(["img", "source", "a"]):
+            for attribute in ("src", "data-original-src", "href"):
+                value = tag.get(attribute)
+                if not isinstance(value, str) or URL_SCHEME.match(value) or value[:1] in "/#":
+                    continue
+                key = normalize_web_path(strip_relative_prefix(unquote(value)))
+                if key in urls:
+                    tag[attribute] = urls[key]
+                    changed = True
+        if changed:
+            post["content"] = str(soup)
 
     @property
     def _dither_enabled(self) -> bool:
@@ -592,7 +703,7 @@ class BlogProcessor:
         if not os.path.exists(source_path):
             logger.warning(f"{kind} not found: {source_path} (referenced in {title})")
             return None
-        published_path = os.path.join(output_dir, strip_relative_prefix(image_ref))
+        published_path = os.path.join(output_dir, _image_file_ref(image_ref))
         if not validate_path_within_root(published_path, self.paths["output"]):
             logger.warning(
                 f"{kind} {image_ref} (referenced in {title}) would be published outside "
@@ -627,6 +738,10 @@ class BlogProcessor:
         )
         post["cover_img_original"] = normalize_web_path(image.rel_path)
         post["cover_img_dithered"] = normalize_web_path(dithered_rel)
+        # Root-relative: listing pages show covers too, away from the post (B92).
+        base = self._post_directory_url(post)
+        post["cover_url"] = f"{base}/{quote(post['cover_img_original'])}"
+        post["cover_dithered_url"] = f"{base}/{quote(post['cover_img_dithered'])}"
         post["cover_img_original_kb"] = _format_kb(image.original_kb)
         post["cover_img_dithered_kb"] = _format_kb(image.dithered_kb)
         post["cover_img_reduction"] = str(image.reduction_percent) if image.has_both_sizes else ""
@@ -639,7 +754,7 @@ class BlogProcessor:
         A file the image cache shows to be current is left as it is.
         """
         cache_key = self._image_cache_keys(source_path, transforms)
-        rel_path = strip_relative_prefix(image_ref)
+        rel_path = _image_file_ref(image_ref)
         original_path = os.path.join(output_dir, rel_path)
         os.makedirs(os.path.dirname(original_path), exist_ok=True)
         original_max_width = self.config.get("images", "blog_original_max_width", default=1600)
@@ -702,6 +817,7 @@ class BlogProcessor:
         Returns:
             The file's size in KB, or None if there is no file.
         """
+        self._record_output(output_path)
         cache = self.image_processor
         if cache_key and cache and cache.output_is_current(cache_key, output_path):
             logger.debug(f"Using cached post image: {output_path}")
@@ -724,9 +840,7 @@ class BlogProcessor:
         if not images:
             return
         try:
-            from bs4 import BeautifulSoup
-
-            soup = BeautifulSoup(post["content"], "html.parser")
+            soup = parse_html(post["content"])
             updated = [image for image in images if _update_image_tag(soup, image)]
             if updated:
                 post["content"] = str(soup)
@@ -765,7 +879,7 @@ class BlogProcessor:
                 resized.save(output_path, format=fmt, **save_options)
         except Exception as e:
             logger.error(f"Error saving resized image {source_path}: {e}")
-            shutil.copy2(source_path, output_path)
+            copy_file(source_path, output_path)
             return False
         return True
 
@@ -822,7 +936,7 @@ class BlogProcessor:
             try:
                 generate()
             except Exception as e:
-                _log_error(f"Error generating {description}: {e}")
+                self._error(f"Error generating {description}: {e}")
 
     def _render_generated_page(self, page: _GeneratedPage) -> str:
         """Render a listing page through its template and write it; returns the output path."""
@@ -834,13 +948,13 @@ class BlogProcessor:
             self._template_variables(page.page_data),
         )
         output_path = self._get_output_path(page.rel_path)
-        _write_page(output_path, rendered)
+        self._write_page(output_path, rendered, f"the generated page {page.page_data.get('url')}")
         return output_path
 
     def _generate_index_pages(self) -> None:
         """Generate the paginated blog index: /blog/, /blog/page/2/, ..."""
         posts_per_page = self._posts_per_page()
-        total_pages = math.ceil(len(self.posts) / posts_per_page)
+        total_pages = max(1, math.ceil(len(self.posts) / posts_per_page))  # "No posts yet"
         global_vars = self.variable_manager.variables.get("global", {})
         list_template = self.config.get("blog", "list_template", default="blog_list.html")
         logger.debug(f"Using template {list_template} for blog index pages")
@@ -910,18 +1024,17 @@ class BlogProcessor:
         """Generate one page per term plus an index of all terms."""
         terms = self.taxonomies[taxonomy_type]
         if not terms:
-            logger.info(f"No {taxonomy_type} found, skipping")
-            return
+            logger.info(f"No {taxonomy_type} found; writing an empty {taxonomy_type} index")
 
         for term in terms.values():
             try:
                 self._generate_term_page(taxonomy_type, term)
             except Exception as e:
-                _log_error(f"Error generating page for {taxonomy_type} '{term['name']}': {e}")
+                self._error(f"Error generating page for {taxonomy_type} '{term['name']}': {e}")
         try:
             self._generate_taxonomy_index_page(taxonomy_type)
         except Exception as e:
-            _log_error(f"Error generating {taxonomy_type} index page: {e}")
+            self._error(f"Error generating {taxonomy_type} index page: {e}")
 
     def _generate_term_page(self, taxonomy_type: str, term: dict[str, Any]) -> None:
         singular = TAXONOMY_SINGULAR[taxonomy_type]
@@ -977,7 +1090,7 @@ class BlogProcessor:
                 )
                 logger.debug(f"Generated archive: {title} -> {output_path}")
             except Exception as e:
-                _log_error(f"Error generating archive '{title}': {e}")
+                self._error(f"Error generating archive '{title}': {e}")
 
     def _posts_by_date_prefix(self) -> dict[tuple[str, ...], list[dict[str, Any]]]:
         """Group posts under ('YYYY',), ('YYYY', 'MM') and ('YYYY', 'MM', 'DD'), newest first.
@@ -1028,22 +1141,17 @@ class BlogProcessor:
 
     def _generate_rss_feed(self) -> None:
         """Write the RSS 2.0 feed of the newest posts."""
-        if not self._rss_enabled() or not self.posts:
+        if not self.urls.feed_enabled():
             return
         try:
-            rss_path = self.config.get("blog", "rss", "path", default="feed.xml")
-            output_path = os.path.join(self.paths["output"], rss_path)
-            _write_page(output_path, self._rss_document(rss_path))
+            rss_path = self.urls.feed_path()
+            output_path = os.path.join(self.paths["output"], *rss_path.split("/"))
+            if not validate_path_within_root(output_path, self.paths["output"]):
+                raise ValueError(f"blog.rss.path {rss_path!r} is outside the output folder")
+            self._write_page(output_path, _xml_safe(self._rss_document(rss_path)), "the RSS feed")
             logger.debug(f"Generated RSS feed -> {output_path}")
         except Exception as e:
-            _log_error(f"Error generating RSS feed: {e}")
-
-    def _rss_enabled(self) -> bool:
-        """blog.rss.enabled, or blog.rss itself when it is given as true/false."""
-        rss = self.config.get("blog", "rss")
-        if isinstance(rss, bool):
-            return rss
-        return bool(self.config.get("blog", "rss", "enabled", default=True))
+            self._error(f"Error generating RSS feed: {e}")
 
     def _rss_document(self, rss_path: str) -> str:
         """Build the feed XML. All interpolated text is XML-escaped."""
@@ -1078,14 +1186,19 @@ class BlogProcessor:
         post_url = site_url + post["full_url"]
         author = post.get("author", self._site_author())
         # Prefer the lighter dithered cover, fall back to the original.
-        cover_rel = post.get("cover_img_dithered") or post.get("cover_img_original")
+        cover = post.get("cover_dithered_url") or post.get("cover_url")
         media_tag = ""
-        if cover_rel:
-            cover_url = f"{site_url}{self._post_directory_url(post)}/{cover_rel.lstrip('/')}"
+        if cover:
+            cover_url = site_url + cover
             media_tag = f'\n        <media:thumbnail url="{_xml_attribute(cover_url)}" />'
         content_tag = ""
         if self.config.get("blog", "rss", "full_content", default=True):
-            base_url = f"{site_url}{self._post_directory_url(post).rstrip('/')}/"
+            # Resolve relative links as a browser does on the post's page: in
+            # its folder for clean and directory URLs (served at .../slug/),
+            # beside slug.html for the html style, where "#note" must stay
+            # on slug.html (B91).
+            post_url = site_url + post["full_url"]
+            base_url = post_url if self.url_style == "html" else post_url.rstrip("/") + "/"
             body = _feed_html(str(post.get("content") or ""), base_url)
             content_tag = f"\n        <content:encoded>{escape(body)}</content:encoded>"
         return (
@@ -1102,12 +1215,43 @@ class BlogProcessor:
         )
 
 
+def _safe_explicit_slug(slug: str, file_path: Path) -> str:
+    """A front matter slug as written, unless a part of it is not URL-safe.
+
+    Each "/"-separated part must already be a slug (case aside), or the
+    URL gets spaces and punctuation, and on Windows an invalid path. Such
+    a slug is passed through slugify, with a warning.
+    """
+    parts = [part for part in slug.strip("/").split("/") if part]
+    if parts and all(slugify(part) == part.lower() for part in parts):
+        return "/".join(parts)
+    safe = "/".join(slugify(part) for part in parts) or slugify(slug)
+    logger.warning(f"{file_path}: slug {slug!r} is not URL-safe; using {safe!r}")
+    return safe
+
+
+def _warn_about_merged_terms(taxonomy_type: str, spellings: dict[str, dict[str, str]]) -> None:
+    """Warn when different terms (not just case variants) share a slug, so one page.
+
+    Args:
+        taxonomy_type: "tags" or "categories".
+        spellings: slug -> {casefolded name: first spelling seen}.
+    """
+    for slug, names in spellings.items():
+        if len(names) > 1:
+            listed = ", ".join(repr(name) for name in names.values())
+            logger.warning(
+                f"The {taxonomy_type} {listed} share the URL slug '{slug}', so they are "
+                "listed on one page. Rename one to keep them apart."
+            )
+
+
 def _log_error(message: str) -> None:
     """Log an error, with the traceback only when debug logging is on."""
     logger.error(message, exc_info=logger.isEnabledFor(logging.DEBUG))
 
 
-def _write_page(output_path: str, content: str) -> None:
+def _write_text(output_path: str, content: str) -> None:
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -1199,7 +1343,8 @@ def _split_terms(taxonomy_value: Any) -> list[str]:
 def _excerpt_from_html(html_content: str, length: int = DEFAULT_EXCERPT_LENGTH) -> str:
     """Strip tags, collapse whitespace and truncate to length (adding '...')."""
     text = re.sub(r"<[^>]+>", "", html_content)
-    text = re.sub(r"\s+", " ", text).strip()
+    # Smarty's &rsquo; and friends: templates escape the excerpt again (B99).
+    text = html.unescape(re.sub(r"\s+", " ", text)).strip()
     if len(text) > length:
         text = text[:length] + "..."
     return text
@@ -1216,30 +1361,31 @@ def _archive_title(date_parts: tuple[str, ...]) -> str:
 
 
 def _local_image_refs(post: dict[str, Any]) -> Iterator[tuple[str, dict]]:
-    """Yield (image_ref, transforms) for each local raster image the post references.
+    """Yield (image_ref, transforms) for each local raster image the post shows.
 
-    Markdown images come first, then <img> tags. Remote, root-relative and
-    SVG images, and anything inside code samples, are skipped. A path that
-    appears more than once is yielded once, with the last Markdown title's
-    transforms (they apply to every occurrence, since all share one file).
+    The images are read from the rendered post, after content Jinja, so
+    reference-style Markdown images and images a Jinja loop writes are
+    found too (B93); code samples are text there, not images. Transforms
+    come from Markdown image titles in the source. Remote, root-relative
+    and SVG images are skipped, and each path is yielded once.
     """
-    content = _without_code(post.get("raw_content", post.get("content", "")))
-    image_refs = []
     transforms_by_ref = {}
-    for match in MARKDOWN_IMAGE.finditer(content):
+    for match in MARKDOWN_IMAGE.finditer(_without_code(post.get("raw_content", ""))):
         path_with_title = match.group(2).strip()
         image_ref = path_with_title.split()[0] if " " in path_with_title else path_with_title
         title = QUOTED_IMAGE_TITLE.search(path_with_title)
         if title:
             _, transforms = _parse_transforms(title.group(1))
             if transforms:
-                transforms_by_ref[image_ref] = transforms
-        image_refs.append(image_ref)
-    image_refs.extend(match.group(1) for match in HTML_IMAGE_SRC.finditer(content))
+                transforms_by_ref[strip_relative_prefix(image_ref)] = transforms
 
+    soup = parse_html(str(post.get("content") or ""))
+    image_refs = [
+        str(img.get("data-original-src") or img.get("src") or "") for img in soup.find_all("img")
+    ]
     for image_ref in dict.fromkeys(image_refs):  # each image once, in first-use order
         if is_post_local_raster_image(image_ref):
-            yield image_ref, transforms_by_ref.get(image_ref, {})
+            yield image_ref, transforms_by_ref.get(strip_relative_prefix(image_ref), {})
 
 
 def _without_code(markdown: str) -> str:
@@ -1292,7 +1438,12 @@ def _indent_columns(line: str) -> int:
 
 def _source_image_path(post: dict[str, Any], image_ref: str) -> str:
     post_source_dir = os.path.dirname(post.get("source_path", ""))
-    return os.path.normpath(os.path.join(post_source_dir, image_ref))
+    return os.path.normpath(os.path.join(post_source_dir, unquote(image_ref)))
+
+
+def _image_file_ref(image_ref: str) -> str:
+    """An image URL from a post as a relative file path: "my%20pic.png" -> "my pic.png"."""
+    return strip_relative_prefix(unquote(split_url_suffix(image_ref)[0]))
 
 
 def _update_image_tag(soup, image: _PublishedImage) -> bool:
@@ -1441,6 +1592,17 @@ def _format_kb(size_kb: Optional[float]) -> str:
     return f"{size_kb:.0f}K" if size_kb else ""
 
 
+# Characters XML 1.0 forbids even when escaped (C0 controls other than tab,
+# newline and carriage return; surrogates; U+FFFE and U+FFFF). One of them,
+# pasted into a post, makes the whole feed unreadable.
+XML_FORBIDDEN_CHARACTERS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _xml_safe(document: str) -> str:
+    """The feed without characters XML 1.0 does not allow."""
+    return XML_FORBIDDEN_CHARACTERS.sub("", document)
+
+
 def _xml_attribute(value: str) -> str:
     return escape(value, {'"': "&quot;"})
 
@@ -1462,7 +1624,7 @@ def _feed_html(html_content: str, base_url: str) -> str:
     Returns:
         The rewritten HTML.
     """
-    soup = BeautifulSoup(html_content, "html.parser")
+    soup = parse_html(html_content)
     for button in soup.find_all("button"):
         button.decompose()
     for tag in soup.find_all(True):

@@ -100,10 +100,11 @@ class TestSolarTemplate:
         _, output = builder(solar_site)
         page = read_page(output, "blog", "local-cover")
         # dithering.js adds the toggle to images that name their original
-        cover = re.search(r"<img[^>]*data-original-src=\"photo.jpg\"[^>]*>", page)
+        # Root-relative, so the URLs also work away from the post (B92)
+        cover = re.search(r"<img[^>]*data-original-src=\"/blog/local-cover/photo.jpg\"[^>]*>", page)
         assert cover is not None
         assert 'alt=""' in cover.group(0)  # decorative without cover_alt
-        assert 'src="dithered/photo.png"' in cover.group(0)
+        assert 'src="/blog/local-cover/dithered/photo.png"' in cover.group(0)
         assert (output / "blog" / "local-cover" / "photo.jpg").is_file()
         assert (output / "blog" / "local-cover" / "dithered" / "photo.png").is_file()
 

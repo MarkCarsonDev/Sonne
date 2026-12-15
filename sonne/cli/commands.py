@@ -8,6 +8,7 @@ import http.server
 import json
 import logging
 import os
+import re
 import socketserver
 import sys
 import threading
@@ -16,11 +17,12 @@ import traceback
 import webbrowser
 from pathlib import Path
 from shutil import copytree, ignore_patterns
-from typing import Optional
+from typing import Callable, Optional
 
 import click
 import yaml
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.panel import Panel
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
@@ -32,6 +34,7 @@ from sonne.core.site_generator import SiteGenerator
 from sonne.utils.path_utils import (
     CONFIG_FILENAMES,
     config_file_in,
+    find_config_file,
     has_site_folders,
     is_sonne_directory,
 )
@@ -54,6 +57,8 @@ OBSERVER_STOP_TIMEOUT_SECONDS = 5
 # watchdog (>= 2.3) also reports files being read. A build reads the watched
 # files, so treating these as changes makes every rebuild trigger another.
 READ_ONLY_WATCH_EVENTS = frozenset({"opened", "closed_no_write"})
+# Source folders serve --watch rebuilds for.
+WATCHED_PATH_KEYS = ("content", "data", "scripts", "static", "templates")
 
 # The installed Sonne package, watched by `serve` for code changes.
 SONNE_PACKAGE_DIR = Path(__file__).resolve().parent.parent
@@ -61,8 +66,21 @@ SONNE_PACKAGE_DIR = Path(__file__).resolve().parent.parent
 SourceFingerprint = tuple[tuple[str, int, int], ...]
 
 
+# "  title: ..." directly under a top-level "site:" (sonne new sets it).
+SITE_TITLE_LINE = re.compile(r"(?m)(^site:[ \t]*\n(?:[ \t]+.*\n)*?[ \t]+title:[ \t]*).*$")
+
+# Set by `sonne -q`: print nothing but errors (logging is at ERROR too).
+_quiet = False
+
+
 def _use_rich() -> bool:
     return console is not None
+
+
+def _say(message: str) -> None:
+    """click.echo for progress and success messages; silent with -q."""
+    if not _quiet:
+        click.echo(message)
 
 
 def _print_traceback_if_verbose() -> None:
@@ -94,7 +112,7 @@ def check_sonne_directory(path: str) -> bool:
         console.print(
             Panel(
                 "[bold red]Not a Sonne Project[/bold red]\n\n"
-                f"The directory [cyan]{path}[/cyan] doesn't contain a Sonne configuration file.\n\n"
+                f"The directory [cyan]{markup_escape(str(path))}[/cyan] doesn't contain a Sonne configuration file.\n\n"
                 + "\n".join(advice)
                 + "\n",
                 title="Error",
@@ -120,13 +138,13 @@ def _report_problems(heading: str, problems: list[str], severity: int) -> None:
     """
     if _use_rich():
         if severity >= logging.ERROR:
-            console.print(f"\n[bold red]{heading} ({len(problems)}):[/bold red]")
+            console.print(f"\n[bold red]{markup_escape(heading)} ({len(problems)}):[/bold red]")
             bullet = "[red]-[/red]"
         else:
-            console.print(f"[yellow]{heading} ({len(problems)}):[/yellow]")
+            console.print(f"[yellow]{markup_escape(heading)} ({len(problems)}):[/yellow]")
             bullet = "[yellow]-[/yellow]"
         for problem in problems:
-            console.print(f"  {bullet} {problem}")
+            console.print(f"  {bullet} {markup_escape(str(problem))}")
         console.print()
     else:
         logger.log(severity, f"{heading} ({len(problems)}):")
@@ -145,6 +163,8 @@ def cli(ctx, verbose, quiet):
 
     Designed to create efficient websites with minimal resource requirements.
     """
+    global _quiet
+    _quiet = quiet
     if quiet:
         logger.setLevel(logging.ERROR)
     else:
@@ -201,8 +221,10 @@ def build(
     path = path or os.getcwd()
     try:
         # An explicit --config says where the site's settings are.
-        if not config and not check_sonne_directory(path):
-            sys.exit(1)
+        if not config:
+            if not check_sonne_directory(path):
+                sys.exit(1)
+            path = _site_dir(path)
         _announce_build(path, no_progress)
 
         config_obj = _load_build_config(path, config, dev)
@@ -220,15 +242,20 @@ def build(
 
         _announce_build_complete(time.time() - ctx.obj["start_time"], output_dir)
         if generator.accessibility_report is not None:
-            click.echo(generator.accessibility_report.summary())
+            _say(generator.accessibility_report.summary())
         if perf and stats:
             _echo_degrading_unencodable(stats.format_report(verbose=True, perf=True))
+        if stats and stats.errors:
+            # Failed pages were written as error pages: never report success,
+            # or CI would deploy them.
+            _report_problems("Build errors", stats.errors, logging.ERROR)
+            sys.exit(1)
 
     except SystemExit:
         raise
     except Exception as e:
         if _use_rich():
-            console.print(f"\n[bold red]Build failed:[/bold red] {e}\n")
+            console.print(f"\n[bold red]Build failed:[/bold red] {markup_escape(str(e))}\n")
         else:
             logger.error(f"Build failed: {e}")
         _print_traceback_if_verbose()
@@ -236,11 +263,28 @@ def build(
 
 
 def _announce_build(path: str, no_progress: bool) -> None:
+    if _quiet:
+        return
     if _use_rich() and not no_progress:
         console.print("\n[bold cyan]Building Sonne Site[/bold cyan]")
-        console.print(f"[dim]Location: {path}[/dim]\n")
+        console.print(f"[dim]Location: {markup_escape(str(path))}[/dim]\n")
     else:
         logger.info(f"Build started  [{path}]")
+
+
+def _site_dir(path: str) -> str:
+    """The folder of the site path belongs to: the one holding its config file.
+
+    Run from a subfolder (content/, output/), config discovery finds the
+    config in a parent folder; the site's paths are relative to that folder,
+    not to where the command was run (B79).
+    """
+    found = find_config_file(path)
+    if found is None or found[1] == 0:
+        return os.path.abspath(path)
+    site_dir = os.path.dirname(os.path.abspath(found[0]))
+    logger.info(f"Using the site at {site_dir}")
+    return site_dir
 
 
 def _load_build_config(path: str, config_path: str, dev: bool) -> Config:
@@ -289,7 +333,7 @@ def _confirm_templates_or_exit(generator: SiteGenerator, assume_yes: bool) -> No
 
 
 def _clean_output(generator: SiteGenerator, output_dir: str) -> None:
-    if _use_rich():
+    if _use_rich() and not _quiet:
         console.print("[yellow]Cleaning output directory...[/yellow]")
     else:
         logger.info(f"Cleaning output directory  [{output_dir}]")
@@ -297,9 +341,11 @@ def _clean_output(generator: SiteGenerator, output_dir: str) -> None:
 
 
 def _announce_build_complete(elapsed_seconds: float, output_dir: str) -> None:
+    if _quiet:
+        return
     if _use_rich():
         console.print(f"\n[bold green]Build complete[/bold green]  ({elapsed_seconds:.2f}s)")
-        console.print(f"[dim]Output: {output_dir}[/dim]\n")
+        console.print(f"[dim]Output: {markup_escape(str(output_dir))}[/dim]\n")
     else:
         logger.info(f"Build complete  {elapsed_seconds:.2f}s  [{output_dir}]")
 
@@ -336,7 +382,7 @@ def new(path, template, name, force):
     """Create a new Sonne site from a template."""
     try:
         site_path = Path(path or os.getcwd())
-        site_name = name or site_path.name
+        site_name = name or site_path.resolve().name
 
         if site_path.exists() and any(site_path.iterdir()) and not force:
             logger.error(f"Directory exists and is not empty: {site_path}")
@@ -373,16 +419,23 @@ def _copy_site_template(template: str, site_path: Path) -> None:
 def _set_site_title(config_path: Path, site_name: str) -> None:
     """Write the site name into the template's own config, if it has one.
 
-    Edits the YAML directly — loading through Config would merge in every
-    default and dump the whole tree over the template's minimal config.
+    Replaces the value of the ``title:`` line under ``site:`` in the text,
+    so the starter's comments and layout stay (B83); a config without such a
+    line is rewritten through YAML instead.
     """
     if not config_path.exists():
         return
-    with open(config_path, encoding="utf-8") as f:
-        site_config = yaml.safe_load(f) or {}
-    site_config.setdefault("site", {})["title"] = site_name
-    with open(config_path, "w", encoding="utf-8") as f:
-        yaml.dump(site_config, f, default_flow_style=False, sort_keys=False)
+    text = config_path.read_text(encoding="utf-8")
+    # A YAML scalar, quoted when needed ('yes', 'a: b'); "..." ends a plain one.
+    title = yaml.safe_dump(site_name, allow_unicode=True).removesuffix("...\n").strip()
+    edited, count = SITE_TITLE_LINE.subn(lambda m: f"{m.group(1)}{title}", text, count=1)
+    if count == 0 or (yaml.safe_load(edited) or {}).get("site", {}).get("title") != site_name:
+        site_config = yaml.safe_load(text) or {}
+        site_config.setdefault("site", {})["title"] = site_name
+        edited = yaml.dump(
+            site_config, default_flow_style=False, sort_keys=False, allow_unicode=True
+        )
+    config_path.write_text(edited, encoding="utf-8")
 
 
 @cli.command()
@@ -470,26 +523,42 @@ class QuietHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             super().log_message(format, *args)
 
 
-class ReuseAddrTCPServer(socketserver.TCPServer):
-    """TCPServer that can rebind immediately after a restart (no TIME_WAIT wait)."""
+class ReuseAddrTCPServer(socketserver.ThreadingTCPServer):
+    """The dev server: a thread per connection, rebinding at once after a restart.
+
+    Threads, because browsers open spare connections that send nothing; one
+    request at a time would wait on them and hang every page load. Address
+    reuse skips the TIME_WAIT delay when the server is restarted.
+    """
 
     allow_reuse_address = True
+    daemon_threads = True  # Ctrl+C must not wait for open connections
 
 
-def _rebuild_site(base_dir: str, dev: bool = False) -> None:
-    """Rebuild a site with a freshly loaded config.
+def _rebuild_site(base_dir: str, dev: bool = False) -> SiteGenerator:
+    """Build a site for `sonne serve`, with a freshly loaded config.
 
-    Used by serve --watch: the config file is in the watch set, so each
-    rebuild must re-read it rather than reuse the Config captured at
-    serve startup.
+    Used for serve's first build and by serve --watch: the config file is in
+    the watch set, so each rebuild must re-read it rather than reuse the
+    Config captured at serve startup.
+
+    Accessibility failures never stop serve (B87): with
+    build.accessibility_checks: error they are reported as warnings, so the
+    author can preview the pages to fix them.
 
     Args:
         base_dir: Absolute path to the site directory.
         dev: Build for the dev environment (serve --dev).
+
+    Returns:
+        The generator that built the site (its paths and statistics).
     """
     config = _load_site_config(base_dir, dev)
+    if config.accessibility_check_mode() == "error":
+        config.set("build", "accessibility_checks", value="warn")
     generator = SiteGenerator(config, base_dir=base_dir)
     generator.generate(skip_cache=False)
+    return generator
 
 
 @cli.command()
@@ -531,24 +600,27 @@ def serve(path, port, host, browser, watch, dev):
         path = os.path.abspath(path or os.getcwd())
         if not check_sonne_directory(path):
             sys.exit(1)
+        path = _site_dir(path)
 
         config = _load_site_config(path, dev)
         if dev:
             click.echo("Environment: development")
         host = _configured_or_default(host, config.get("serve", "host"), DEFAULT_SERVE_HOST)
         port = _configured_or_default(port, config.get("serve", "port"), DEFAULT_SERVE_PORT)
-        output_path = config.get("paths", "output", default="output")
-        output_dir = output_path if os.path.isabs(output_path) else os.path.join(path, output_path)
 
-        _initial_build_or_exit(config, path)
+        # Watch before the first build: an edit saved while it runs (after it
+        # read that file) must still trigger a rebuild (B88).
+        if watch:
+            observer = _start_watching(path, config, dev)
+        # The folder the build wrote, defaults filled in (B89: an empty
+        # paths.output served the project folder itself).
+        output_dir = _initial_build_or_exit(path, dev)
 
         # Serve the output dir without chdir'ing into it (a chdir broke
         # every later relative-path resolution in watch rebuilds)
         handler = functools.partial(QuietHTTPRequestHandler, directory=output_dir)
         httpd = ReuseAddrTCPServer((host, port), handler)
-
-        if watch:
-            observer = _start_watching(path, config, dev)
+        port = httpd.server_address[1]  # the port really bound (--port 0 picks one)
 
         url = f"http://{host}:{port}"
         if browser:
@@ -582,15 +654,22 @@ def _configured_or_default(cli_value, config_value, default):
     return default
 
 
-def _initial_build_or_exit(config: Config, path: str) -> None:
+def _initial_build_or_exit(path: str, dev: bool) -> str:
+    """serve's first build; exits if it cannot run at all.
+
+    Returns:
+        The output folder to serve.
+    """
     click.echo("Building site...")
     try:
-        SiteGenerator(config, base_dir=path).generate()
+        generator = _rebuild_site(path, dev)
     except Exception as e:
         logger.error(f"Initial build failed: {e}")
         _print_traceback_if_verbose()
         sys.exit(1)
-    click.echo("Build complete")
+    errors = generator.stats.errors
+    click.echo(f"Build complete with {len(errors)} errors" if errors else "Build complete")
+    return generator.paths["output"]
 
 
 class SiteRebuilder:
@@ -622,23 +701,41 @@ class SiteRebuilder:
         self._building = False
         self._rerun_requested = False  # a change arrived while building
 
-        self.watch_dirs = [
-            directory
-            for directory in [
-                config.get("paths", "content"),
-                config.get("paths", "data"),
-                config.get("paths", "scripts"),
-                config.get("paths", "static"),
-                config.get("paths", "templates"),
-            ]
-            if directory
-        ]
         # Same candidate list config discovery uses — a project using
         # .sonne.yaml etc. must also rebuild on config edits.
         self.watch_files = list(CONFIG_FILENAMES)
-        self._watched_roots = [
-            Path(os.path.normpath(os.path.join(base_dir, watched)))
+        # Called with each new watched folder outside the site folder, which
+        # the file watcher must then also observe (B90).
+        self.on_new_outside_folder: Optional[Callable[[Path], None]] = None
+        self.watch_dirs: list[str] = []
+        self._watched_roots: list[Path] = []
+        self.watch_config(config)
+
+    def watch_config(self, config: Config) -> None:
+        """Watch the source folders this config names (again after a config edit)."""
+        self.watch_dirs = [
+            directory
+            for directory in [config.get("paths", key) for key in WATCHED_PATH_KEYS]
+            if directory
+        ]
+        roots = [
+            Path(os.path.normpath(os.path.join(self.base_dir, watched)))
             for watched in self.watch_dirs + self.watch_files
+        ]
+        site = Path(self.base_dir)
+        for root in roots:
+            outside = root != site and site not in root.parents
+            if outside and root not in self._watched_roots and self.on_new_outside_folder:
+                self.on_new_outside_folder(root)
+        self._watched_roots = roots
+
+    def outside_folders(self) -> list[Path]:
+        """Watched folders outside the site folder (existing ones)."""
+        site = Path(self.base_dir)
+        return [
+            root
+            for root in self._watched_roots
+            if root != site and site not in root.parents and root.is_dir()
         ]
 
     def file_changed(self, changed_path: str) -> None:
@@ -693,8 +790,10 @@ class SiteRebuilder:
         try:
             click.echo("\nChange detected — rebuilding...")
             # Fresh Config: the edit may have BEEN the config
-            _rebuild_site(self.base_dir, self.dev)
-            click.echo("Rebuilt")
+            generator = _rebuild_site(self.base_dir, self.dev)
+            self.watch_config(generator.config)
+            errors = generator.stats.errors
+            click.echo(f"Rebuilt with {len(errors)} errors" if errors else "Rebuilt")
         except Exception as e:
             click.echo(f"Rebuild failed: {e}")
             _print_traceback_if_verbose()
@@ -747,7 +846,11 @@ def _paths_touched_by(event) -> list[str]:
         return []
     if event.event_type == "moved":
         return [path for path in (event.src_path, getattr(event, "dest_path", "")) if path]
-    return [] if event.is_directory else [event.src_path]
+    if event.is_directory and event.event_type != "deleted":
+        return []
+    # A deleted folder counts: moving one to the trash from outside the
+    # watched tree reports only that (B90).
+    return [event.src_path]
 
 
 def _start_watching(path: str, config: Config, dev: bool = False) -> Optional[BaseObserver]:
@@ -764,7 +867,16 @@ def _start_watching(path: str, config: Config, dev: bool = False) -> Optional[Ba
                 rebuilder.file_changed(changed_path)
 
     observer = Observer()
-    observer.schedule(_WatchdogAdapter(), path, recursive=True)
+    handler = _WatchdogAdapter()
+    observer.schedule(handler, path, recursive=True)
+    for folder in rebuilder.outside_folders():  # e.g. paths.templates: ../shared
+        observer.schedule(handler, str(folder), recursive=True)
+
+    def watch_outside_folder(folder: Path) -> None:
+        if folder.is_dir():
+            observer.schedule(handler, str(folder), recursive=True)
+
+    rebuilder.on_new_outside_folder = watch_outside_folder
     observer.start()
     click.echo(f"Watching: {', '.join([*rebuilder.watch_dirs, 'config'])}")
     return observer

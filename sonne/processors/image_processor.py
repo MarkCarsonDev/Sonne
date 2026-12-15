@@ -9,12 +9,12 @@ import json
 import logging
 import os
 import re
-import shutil
 import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from glob import escape as glob_escape
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -24,6 +24,7 @@ from PIL import Image, ImageOps
 from sonne.processors.dithered_images import DitheredImages
 from sonne.utils.build_stats import BuildStatistics
 from sonne.utils.constants import IMAGE_EXTENSIONS, PAGE_EXTENSIONS
+from sonne.utils.file_utils import copy_file
 from sonne.utils.path_utils import sorted_paths
 
 logger = logging.getLogger("sonne")
@@ -89,6 +90,9 @@ _D65_WHITE_VALUES = D65_WHITE.tolist()
 KMEANS_SEED = 42
 KMEANS_MAX_ITERATIONS = 20
 KMEANS_TOLERANCE = 1e-4
+# Alpha lookup table: pixels at least half opaque stay, the rest are cut out.
+OPAQUE_FROM_HALF_ALPHA = [0] * 128 + [255] * 128
+KMEANS_SAMPLE_SIZE = 20_000  # pixels used to place color_lab's palette
 
 DEFAULT_MAX_WORKERS = 4
 
@@ -127,15 +131,23 @@ class VariantSettings:
     dither_formats: list[str]
     dither_sizes: set[int]
 
+    def variant_count(self) -> int:
+        """How many files a complete run writes: originals, plus dithered sizes."""
+        dithered_sizes = [width for width in self.sizes if width in self.dither_sizes]
+        return len(self.sizes) * len(self.formats) + (
+            len(dithered_sizes) * len(self.dither_formats) if self.dither else 0
+        )
+
     def cache_key(self, source_path: str, file_hash: Optional[str], name: str) -> str:
         """Cache key covering the source file, its output name and every output-affecting setting.
 
         The "v3" prefix was bumped when the output name joined the key (an
         image's name changes when another image takes or frees its file
-        name), so entries in the old layout are invalidated once.
+        name); "v4" when transparency was kept through dithering (B111) and
+        entries started recording each file's signature.
         """
         return (
-            f"v3:{source_path}:{name}:{file_hash}:{self.dither}:{self.optimize}"
+            f"v4:{source_path}:{name}:{file_hash}:{self.dither}:{self.optimize}"
             f":{_joined(self.formats)}:{_joined(self.sizes)}"
             f":{self.dither_method}:{self.dither_colors}"
             f":{self.webp_method}:{self.webp_method_original}"
@@ -413,13 +425,14 @@ class ImageProcessor:
             return
 
         original_path = self._static_output_path(source_path)
-        dithered_path = _dithered_path_for(original_path)
+        dithered_path = _dithered_path_for(original_path, source_path)
         self._write_legacy_original_copy(source_path, original_path)
         dither_method = self.config.get("images", "dither_method", default="bayer")
         dither_colors = self.config.get("images", "dither_colors", default=4)
         file_hash = self._file_hash(source_path) if not skip_cache else None
-        # "static-v2": the dithered copy moved from the image's own URL to dithered/.
-        cache_key = f"static-v2:{source_path}:{file_hash}:{dither}:{dither_method}:{dither_colors}"
+        # "static-v2": the dithered copy moved from the image's own URL to
+        # dithered/; "static-v3": transparency is kept through dithering (B111).
+        cache_key = f"static-v3:{source_path}:{file_hash}:{dither}:{dither_method}:{dither_colors}"
 
         if not skip_cache and self.output_is_current(cache_key, dithered_path):
             logger.debug(f"Using cached version of static image: {source_path}")
@@ -463,7 +476,7 @@ class ImageProcessor:
         """
         legacy_path = _with_original_suffix(original_path)
         try:
-            shutil.copy2(source_path, legacy_path)
+            copy_file(source_path, legacy_path)
         except OSError as e:
             logger.error(f"Error copying static image {source_path} to {legacy_path}: {e}")
 
@@ -494,7 +507,7 @@ class ImageProcessor:
         output_path = self._static_output_path(source_path)
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         try:
-            shutil.copy2(source_path, output_path)
+            copy_file(source_path, output_path)
             logger.debug(f"Copied static image: {source_path} -> {output_path}")
         except OSError as e:
             logger.error(f"Error copying static image {source_path} to {output_path}: {e}")
@@ -511,7 +524,7 @@ class ImageProcessor:
         output_filename: Optional[str] = None,
         options: Optional[dict[str, Any]] = None,
         skip_cache: bool = False,
-    ) -> dict[str, dict[str, str]]:
+    ) -> dict[Any, dict[str, str]]:
         """Write resized originals and dithered variants of a content image.
 
         Args:
@@ -550,8 +563,11 @@ class ImageProcessor:
                 width, height = image.size
                 for key, fmt, rel_path in self._write_variants(image, stem, settings):
                     results.setdefault(key, {})[fmt] = rel_path
-            if not skip_cache and self.cache_file:
-                self.cache[cache_key] = results
+            written = sum(len(formats) for formats in results.values())
+            # Only complete results: a format that failed to save would
+            # otherwise stay missing until the source changed (B113).
+            if not skip_cache and self.cache_file and written == settings.variant_count():
+                self._cache_variants(cache_key, results)
             self._register_variants(results)
             self._count(images_processed=1, cache_misses=0 if skip_cache else 1)
         except Exception as e:
@@ -609,17 +625,39 @@ class ImageProcessor:
         A hit only counts if every output file still exists: ``sonne build
         --clean`` wipes the output dir but keeps the cache.
         """
-        cached = self.cache.get(cache_key)
-        if cached is None:
+        entry = self.cache.get(cache_key)
+        if not isinstance(entry, dict):
             return None
-        if isinstance(cached, dict) and all(
-            os.path.exists(os.path.join(self.paths["output"], rel))
-            for fmts in cached.values()
-            for rel in (fmts.values() if isinstance(fmts, dict) else [])
+        variants, signatures = entry.get("variants"), entry.get("signatures")
+        if not isinstance(variants, dict) or not isinstance(signatures, dict):
+            return None
+        # JSON turned the int keys of dithered variants into strings; as
+        # strings they were never registered, so pages lost their dithered
+        # images on every cached build (B113).
+        restored = {
+            (int(key) if str(key).isdigit() else key): formats
+            for key, formats in variants.items()
+            if isinstance(formats, dict)
+        }
+        paths = [rel for formats in restored.values() for rel in formats.values()]
+        if paths and all(
+            _file_signature(os.path.join(self.paths["output"], rel)) == signatures.get(rel)
+            for rel in paths
         ):
-            return cached
-        logger.debug(f"Cache hit for {source_path} but outputs missing; reprocessing")
+            return restored
+        logger.debug(f"Cache hit for {source_path} but outputs changed; reprocessing")
         return None
+
+    def _cache_variants(self, cache_key: str, results: dict[Any, dict[str, str]]) -> None:
+        """Cache results with each file's signature, so a changed file is a miss."""
+        self.cache[cache_key] = {
+            "variants": {str(key): formats for key, formats in results.items()},
+            "signatures": {
+                rel: _file_signature(os.path.join(self.paths["output"], rel))
+                for formats in results.values()
+                for rel in formats.values()
+            },
+        }
 
     def _write_variants(
         self, image: "Image.Image", stem: str, settings: VariantSettings
@@ -728,7 +766,16 @@ class ImageProcessor:
             colors = self.config.get("images", "dither_colors", default=4)
         colors = _clamp_palette_size(colors)
         method = (method or "bayer").lower().strip()
+        # Transparent pixels hold any colour (often black): dither the image
+        # as seen on white, then cut the transparent parts out again (B111).
+        alpha = _transparency_mask(img)
+        if alpha is None:
+            return self._dither_opaque(img, method, colors)
+        dithered = self._dither_opaque(_on_white(img), method, colors).convert("RGBA")
+        dithered.putalpha(alpha.point(OPAQUE_FROM_HALF_ALPHA))
+        return dithered
 
+    def _dither_opaque(self, img: "Image.Image", method: str, colors: int) -> "Image.Image":
         if method == "bayer":
             return _bayer_dither(img, colors)
         if method in ("grayscale", "palette"):
@@ -799,7 +846,7 @@ class ImageProcessor:
         """
         try:
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            shutil.copy2(input_path, output_path)
+            copy_file(input_path, output_path)
             logger.debug(f"Copied original image: {input_path} -> {output_path}")
         except Exception as e:
             logger.error(f"Error copying original image {input_path}: {e}")
@@ -843,6 +890,7 @@ def _save_image(
     elif fmt == "png":
         image.save(path, format="PNG", optimize=optimize)
     elif fmt in ("jpg", "jpeg"):
+        image = _on_white(image) if _transparency_mask(image) is not None else image
         image.convert("RGB").save(path, format="JPEG", quality=LOSSY_QUALITY, optimize=optimize)
     else:
         image.save(path, format=fmt.upper())
@@ -934,11 +982,48 @@ def _is_processable_image(file_path: Path, root: Path, used_paths: Optional[set[
     return used_paths is None or str(file_path.resolve()) in used_paths
 
 
-def _dithered_path_for(original_path: str) -> str:
-    """``<dir>/a.jpg`` -> ``<dir>/dithered/a.png``."""
+def _transparency_mask(image: "Image.Image") -> "Optional[Image.Image]":
+    """The image's alpha channel when some pixel is not fully opaque, else None."""
+    if image.mode == "P" and "transparency" in image.info:
+        image = image.convert("RGBA")
+    if image.mode not in ("RGBA", "LA", "PA"):
+        return None
+    alpha = image.getchannel("A")
+    lowest = alpha.getextrema()[0]
+    return alpha if isinstance(lowest, (int, float)) and lowest < 255 else None
+
+
+def _on_white(image: "Image.Image") -> "Image.Image":
+    """The image composited onto white, as RGB."""
+    rgba = image.convert("RGBA")
+    background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    return Image.alpha_composite(background, rgba).convert("RGB")
+
+
+def _dithered_path_for(original_path: str, source_path: Optional[str] = None) -> str:
+    """``<dir>/a.jpg`` -> ``<dir>/dithered/a.png``.
+
+    When another image beside the source shares its stem (a.jpg and a.png),
+    the extension joins the name, ``dithered/a-jpg.png``: both would
+    otherwise write one file and show the same picture (B112).
+    """
     directory, file_name = os.path.split(original_path)
-    stem = os.path.splitext(file_name)[0]
+    stem, ext = os.path.splitext(file_name)
+    if source_path is not None and _stem_is_shared(source_path):
+        stem = f"{stem}-{ext.lstrip('.').lower()}"
     return os.path.join(directory, DITHERED_DIR_NAME, stem + ".png")
+
+
+def _stem_is_shared(source_path: str) -> bool:
+    """Whether another image in the source's folder has the same stem."""
+    source = Path(source_path)
+    return any(
+        sibling != source
+        and sibling.stem == source.stem
+        and sibling.suffix.lower() in IMAGE_EXTENSIONS
+        and sibling.is_file()
+        for sibling in source.parent.glob(f"{glob_escape(source.stem)}.*")
+    )
 
 
 def _with_original_suffix(path: str) -> str:
@@ -1026,9 +1111,16 @@ def _lab_kmeans_dither(img: "Image.Image", k: int = 4) -> "Image.Image":
 def _kmeans_centres(pixels: np.ndarray, k: int) -> np.ndarray:
     """k cluster centres of (N, 3) LAB pixels (Lloyd's algorithm, seeded start)."""
     rng = np.random.default_rng(KMEANS_SEED)
+    # A sample is enough to place the centres; all pixels at k=256 needed
+    # gigabytes (an N x k x 3 array) and minutes (B114).
+    if len(pixels) > KMEANS_SAMPLE_SIZE:
+        pixels = pixels[rng.choice(len(pixels), KMEANS_SAMPLE_SIZE, replace=False)]
+    k = min(k, len(pixels))  # a tiny image has fewer pixels than colours
     centres = pixels[rng.choice(len(pixels), k, replace=False)].copy()
+    squared_norms = np.sum(pixels**2, axis=1)[:, None]
     for _ in range(KMEANS_MAX_ITERATIONS):
-        distances = np.sum((pixels[:, None] - centres[None]) ** 2, axis=-1)
+        # |p - c|^2 = |p|^2 - 2 p.c + |c|^2: an N x k array, not N x k x 3
+        distances = squared_norms - 2 * pixels @ centres.T + np.sum(centres**2, axis=1)[None]
         labels = np.argmin(distances, axis=-1)
         new_centres = np.array(
             [pixels[labels == i].mean(0) if (labels == i).any() else centres[i] for i in range(k)]

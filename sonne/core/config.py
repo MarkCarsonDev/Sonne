@@ -7,13 +7,17 @@ import copy
 import json
 import logging
 import os
+import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 
 from sonne.core.deprecations import apply_config_deprecations
-from sonne.utils.path_utils import find_config_file
+from sonne.utils.path_utils import URL_SCHEME, find_config_file, split_url_suffix
+from sonne.utils.url_pattern import expand_url_pattern
 
 logger = logging.getLogger("sonne")
 
@@ -130,8 +134,10 @@ DEFAULT_BLOG_DIRECTORY = DEFAULT_CONFIG["blog"]["directory"]
 # Sections that may also be given as one scalar: url_style: clean (one
 # style for every environment) and blog.rss: false (feed on/off).
 SCALARS_ALLOWED_FOR_SECTION = {("url_style",): str, ("blog", "rss"): bool}
-# Trimmed from both ends of blog.directory: slashes of either kind, spaces.
-BLOG_DIRECTORY_TRIM = "/\\ "
+
+
+class ConfigError(Exception):
+    """The site's config file exists but cannot be read or is not a mapping."""
 
 
 class Config:
@@ -174,10 +180,13 @@ class Config:
     def _load_config(self) -> dict[str, Any]:
         """Load configuration from file and merge with defaults.
 
-        An unreadable or unsupported file is logged and the defaults are used.
-
         Returns:
             Complete configuration dictionary.
+
+        Raises:
+            ConfigError: The file cannot be read or parsed, or holds something
+                other than a mapping. Building with the defaults instead would
+                publish a placeholder site and report success.
         """
         config = copy.deepcopy(DEFAULT_CONFIG)
         if not self.config_path:
@@ -185,25 +194,32 @@ class Config:
 
         try:
             self._merge_user_config(config, self.config_path)
-        except Exception as e:
-            logger.error(f"Error loading configuration file: {e}")
-            logger.warning("Using default configuration")
+        except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as e:
+            raise ConfigError(f"Cannot read configuration file {self.config_path}: {e}") from e
         return config
 
     def _merge_user_config(self, config: dict[str, Any], config_path: str) -> None:
         ext = Path(config_path).suffix.lower()
         if ext not in YAML_EXTENSIONS + JSON_EXTENSIONS:
-            logger.warning(f"Unsupported config format: {ext}")
-            return
+            # Building with the defaults would publish a placeholder site (B76).
+            supported = ", ".join(YAML_EXTENSIONS + JSON_EXTENSIONS)
+            raise ConfigError(
+                f"Unsupported config file format '{ext or Path(config_path).name}' for "
+                f"{config_path}; use one of {supported}"
+            )
 
-        with open(config_path, encoding="utf-8") as f:
+        # utf-8-sig: a byte order mark (common from Windows editors) is not content.
+        with open(config_path, encoding="utf-8-sig") as f:
             user_config = yaml.safe_load(f) if ext in YAML_EXTENSIONS else json.load(f)
 
         if isinstance(user_config, dict):
             apply_config_deprecations(user_config)
             _deep_merge(user_config, config)
         elif user_config is not None:
-            logger.warning(f"Configuration file {config_path} is not a mapping; ignoring it")
+            raise ConfigError(
+                f"Configuration file {config_path} must be a mapping of settings, "
+                f"not {type(user_config).__name__}"
+            )
         logger.debug(f"Loaded configuration from {config_path}")
 
     def get(self, *keys: str, default: Any = None) -> Any:
@@ -277,9 +293,7 @@ class Config:
         logger.debug(f"Configuration saved to {save_path}")
 
     def normalize_paths(self, base_dir: str) -> dict[str, str]:
-        """Normalize all path configurations to absolute paths.
-
-        Output and cache directories are created if missing.
+        """Normalize all path configurations to absolute paths (nothing is created).
 
         Args:
             base_dir: Base directory to resolve relative paths against.
@@ -294,8 +308,6 @@ class Config:
             full_path = (
                 value if os.path.isabs(value) else os.path.abspath(os.path.join(base_dir, value))
             )
-            if key in ["output", "cache"]:
-                os.makedirs(full_path, exist_ok=True)
             paths[key] = full_path
         return paths
 
@@ -337,8 +349,18 @@ class Config:
         problems = []
         if not site_config.get("title"):
             problems.append("Site title is not set")
-        if not site_config.get("base_url"):
+        language = site_config.get("language", "en")
+        if not isinstance(language, str) or not language.strip():
+            # YAML 1.1 reads `language: no` (Norwegian) as false (B78).
+            problems.append(
+                f"site.language must be a language tag such as 'en' (got {language!r}); "
+                'quote it in YAML: language: "no"'
+            )
+        base_url = site_config.get("base_url")
+        if not base_url:
             problems.append("Site base_url is not set")
+        elif isinstance(base_url, str):
+            problems += _base_url_path_problems(base_url)
         return problems
 
     def _path_problems(self) -> list[str]:
@@ -377,6 +399,15 @@ class Config:
             problems.append(f"blog.directory is empty; using '{DEFAULT_BLOG_DIRECTORY}'")
         if not blog.get("template"):
             problems.append("Blog is enabled but template is not set")
+        url_pattern = blog.get("url_pattern")
+        if url_pattern:
+            try:
+                expand_url_pattern(str(url_pattern), datetime(2025, 1, 2), "a-post")
+            except (KeyError, IndexError, ValueError) as e:
+                problems.append(
+                    f"blog.url_pattern {url_pattern!r} is invalid ({e!r}); use the "
+                    "placeholders {year}, {month}, {day} and {slug}"
+                )
         posts_per_page = blog.get("posts_per_page", 10)
         if not _is_strict_int(posts_per_page) or posts_per_page < 1:
             problems.append("blog.posts_per_page must be a positive integer")
@@ -414,13 +445,18 @@ class Config:
         """The blog's folder, relative to paths.content (and to the output root).
 
         A missing, null, empty or non-string blog.directory means the
-        default 'blog'; surrounding slashes are dropped ('posts/' -> 'posts').
+        default 'blog'; slashes of either kind separate folders, and
+        surrounding ones are dropped ('writing\\posts/' -> 'writing/posts').
         Every component resolves the directory through this one method.
         """
         configured = self.get("blog", "directory")
-        if isinstance(configured, str) and configured.strip(BLOG_DIRECTORY_TRIM):
-            return configured.strip(BLOG_DIRECTORY_TRIM)
-        return DEFAULT_BLOG_DIRECTORY
+        if not isinstance(configured, str):
+            return DEFAULT_BLOG_DIRECTORY
+        # Either separator, as written on any platform (B77): writing\posts
+        # and /writing/posts/ both mean writing/posts.
+        parts = [part.strip() for part in re.split(r"[/\\]+", configured)]
+        normalized = "/".join(part for part in parts if part)
+        return normalized or DEFAULT_BLOG_DIRECTORY
 
     def get_url_style(self) -> str:
         """Get the URL style based on configuration and environment.
@@ -448,9 +484,12 @@ class Config:
     def format_url(self, url: str) -> str:
         """Format a URL based on the current URL style configuration.
 
-        External URLs and URLs already ending in .html/.htm are returned
-        unchanged. 'html' appends .html (index.html after a trailing slash),
-        'directory' ensures a trailing slash, 'clean' strips one (except '/').
+        URLs with a scheme (https:, mailto:, ...), protocol-relative URLs,
+        bare fragments and paths already ending in .html/.htm are returned
+        unchanged. Otherwise the style applies to the path and any ?query or
+        #fragment stays at the end: 'html' appends .html (index.html after a
+        trailing slash), 'directory' ensures a trailing slash, 'clean' strips
+        one (except '/').
 
         Args:
             url: The URL to format (e.g. '/about')
@@ -458,19 +497,42 @@ class Config:
         Returns:
             Formatted URL according to the current URL style.
         """
-        if url.startswith(("http://", "https://")) or url.endswith((".html", ".htm")):
+        path, suffix = split_url_suffix(url)
+        if not path or url.startswith("//") or URL_SCHEME.match(url):
+            return url
+        if path.endswith((".html", ".htm")):
             return url
 
         url_style = self.get_url_style()
         logger.debug(f"Formatting URL '{url}' with style '{url_style}'")
+        return _styled_path(path, url_style) + suffix
 
-        if url_style == "html":
-            return f"{url}index.html" if url.endswith("/") else f"{url}.html"
-        if url_style == "directory":
-            return url if url.endswith("/") else f"{url}/"
-        if url.endswith("/") and url != "/":
-            return url[:-1]
-        return url
+
+def _base_url_path_problems(base_url: str) -> list[str]:
+    """B64: a base_url below the domain root (GitHub project pages: /repo/).
+
+    Templates and Sonne link from the domain root (/css/style.css), so such
+    a site's links break; say so until subpath hosting is supported.
+    """
+    parsed = urlsplit(base_url)
+    if not parsed.netloc or parsed.path.strip("/") == "":
+        return []
+    root = urlunsplit((parsed.scheme, parsed.netloc, "/", "", ""))
+    return [
+        f"site.base_url has a path ({parsed.path}), but Sonne's links start at the "
+        f"domain root: serve the site at {root} or links will break"
+    ]
+
+
+def _styled_path(path: str, url_style: str) -> str:
+    """A site path in the given URL style (see Config.format_url)."""
+    if url_style == "html":
+        return f"{path}index.html" if path.endswith("/") else f"{path}.html"
+    if url_style == "directory":
+        return path if path.endswith("/") else f"{path}/"
+    if path.endswith("/") and path != "/":
+        return path[:-1]
+    return path
 
 
 def _scalars_in_place_of_sections(

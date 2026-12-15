@@ -1,4 +1,5 @@
 ---
+jinja: true  # lets links use page_url(), right in every url_style
 title: About Me
 subtitle: Designer, developer, and creative problem-solver
 template: page.html
@@ -54,4 +55,4 @@ Outside of work, I enjoy photography, hiking, and collecting vintage design book
 
 ## Let's Work Together
 
-If you think we'd be a good fit for a project, I'd love to hear from you. Feel free to [get in touch](/contact/) and let's create something amazing together!
+If you think we'd be a good fit for a project, I'd love to hear from you. Feel free to [get in touch]({{ page_url('/contact') }}) and let's create something amazing together!

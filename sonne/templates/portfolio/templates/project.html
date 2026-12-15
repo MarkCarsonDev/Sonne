@@ -54,7 +54,7 @@
         {% endif %}
         
         <nav class="project-navigation" aria-label="Projects">
-            <a href="/portfolio/" class="back-to-portfolio">Back to Portfolio</a>
+            <a href="{{ page_url('/portfolio') }}" class="back-to-portfolio">Back to Portfolio</a>
             
             {% if page.prev_project %}
             <a href="{{ page.prev_project.url }}" class="prev-project">

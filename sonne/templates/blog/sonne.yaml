@@ -8,9 +8,9 @@ site:
     - text: Home
       url: /
     - text: Blog
-      url: /blog/
+      url: /blog
     - text: About
-      url: /about/
+      url: /about
 
 paths:
   content: content

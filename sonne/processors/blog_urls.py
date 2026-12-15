@@ -7,6 +7,7 @@ tag_url(), category_url() and archive_url(), so links can never drift from
 the pages they point at.
 """
 
+import re
 from typing import Optional, Union
 
 from sonne.core.config import Config
@@ -59,7 +60,28 @@ class BlogUrls:
             if part is None:
                 break
             parts.append(f"{int(part):02d}")
-        return self._format(f"/{self._blog_dir()}/{'/'.join(parts)}/")
+        # No trailing slash: format_url adds what the URL style needs, and
+        # with the html style the archive is 2025.html, not 2025/index.html (B98).
+        return self._format(f"/{self._blog_dir()}/{'/'.join(parts)}")
+
+    def feed_path(self) -> str:
+        """blog.rss.path inside the output folder: "/feed.xml" means "feed.xml" (B96)."""
+        configured = str(self._config.get("blog", "rss", "path", default="feed.xml") or "")
+        parts = [part for part in re.split(r"[/\\]+", configured) if part]
+        return "/".join(parts) or "feed.xml"
+
+    def feed_enabled(self) -> bool:
+        """Whether a feed is written: the blog is on, and blog.rss (or .enabled) is true."""
+        if not self._config.get("blog", "enabled", default=True):
+            return False
+        rss = self._config.get("blog", "rss")
+        if isinstance(rss, bool):
+            return rss
+        return bool(self._config.get("blog", "rss", "enabled", default=True))
+
+    def feed(self) -> str:
+        """The feed's URL ("/feed.xml"), or "" when no feed is written (B105)."""
+        return f"/{self.feed_path()}" if self.feed_enabled() else ""
 
     def _taxonomy(self, taxonomy_type: str, name: Optional[str]) -> str:
         if name is None:

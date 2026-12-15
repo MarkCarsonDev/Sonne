@@ -16,7 +16,8 @@ from sonne.core.config import DEFAULT_CONFIG, Config
 from sonne.core.variable_manager import VariableManager
 from sonne.processors.blog_processor import BlogProcessor
 from sonne.processors.image_processor import ImageProcessor
-from sonne.processors.template_processor import TemplateProcessor
+from sonne.processors.template_processor import FrontMatterError, TemplateProcessor
+from sonne.script_api import active_build
 from sonne.utils.a11y_check import (
     AccessibilityCheckFailed,
     AccessibilityReport,
@@ -30,6 +31,7 @@ from sonne.utils.file_utils import (
     copy_template_static_files,
     ensure_dir,
 )
+from sonne.utils.output_manifest import OutputManifest
 from sonne.utils.page_location import page_output_path, page_url
 from sonne.utils.page_size import inject_page_size_labels
 from sonne.utils.path_utils import sorted_paths, validate_path_within_root
@@ -41,9 +43,18 @@ logger = logging.getLogger("sonne")
 MAX_A11Y_PAGES_REPORTED = 10
 MAX_A11Y_FINDINGS_PER_PAGE = 5
 
+# Folders the site is built from; paths.output must not overlap any of them.
+SOURCE_PATH_KEYS = ("content", "static", "templates", "data", "scripts")
+# Kept by clean_output: the output folder may be a deploy repository.
+KEPT_BY_CLEAN = frozenset({".git"})
+
 ALWAYS_RUN_STEP_COUNT = 5
 BLOG_STEP_COUNT = 2  # collect metadata + render posts
 IMAGE_STEP_COUNT = 1
+
+
+class UnsafeOutputDirectory(Exception):
+    """paths.output is the site directory, contains it, or overlaps a source folder."""
 
 
 class SiteGenerator:
@@ -61,6 +72,9 @@ class SiteGenerator:
 
         self._fill_missing_paths()
         self.paths = self.config.normalize_paths(self.base_dir)
+        self._check_output_dir()  # before anything is created there
+        for key in ("output", "cache"):
+            os.makedirs(self.paths[key], exist_ok=True)
 
         logger.debug(f"URL style: {self.config.get_url_style()}")
         logger.debug(f"Paths: {self.paths}")
@@ -78,12 +92,14 @@ class SiteGenerator:
         self.stats = BuildStatistics()
         # Per-build state, reset by each generate().
         self._progress = _StepProgress(0)
-        # Which source file produced each output file, so collisions
-        # (about.md vs about/index.md) warn instead of silently
-        # last-writer-winning.
-        self._written_outputs: dict[str, str] = {}
+        # What this build renders (and from what: about.md and about/index.md
+        # writing one file warn instead of silently last-writer-winning); leftovers of the previous build are removed.
+        self.output_manifest = self._new_output_manifest()
         # Result of the last build's accessibility check (None when off).
         self.accessibility_report: Optional[AccessibilityReport] = None
+
+    def _new_output_manifest(self) -> OutputManifest:
+        return OutputManifest(self.paths["output"], self.paths.get("cache"))
 
     def _fill_missing_paths(self) -> None:
         """Give every standard path key its default when unset or empty."""
@@ -91,8 +107,34 @@ class SiteGenerator:
             if not self.config.get("paths", key):
                 self.config.set("paths", key, value=default)
 
+    def _check_output_dir(self) -> None:
+        """Refuse an output folder that a build or --clean would destroy sources in.
+
+        Raises:
+            UnsafeOutputDirectory: When paths.output is the site directory or
+                one of its parents, or is, contains or is inside a source folder.
+        """
+        output = Path(self.paths["output"]).resolve()
+        site = Path(self.base_dir).resolve()
+        if output == site or output in site.parents:
+            raise UnsafeOutputDirectory(
+                f"paths.output ({output}) is the site directory or contains it; "
+                "building there would mix output with the site's sources and "
+                "--clean would delete them. Use a separate folder such as 'output'."
+            )
+        for key in SOURCE_PATH_KEYS:
+            source_path = self.paths.get(key)
+            if not source_path:
+                continue
+            source = Path(source_path).resolve()
+            if output == source or output in source.parents or source in output.parents:
+                raise UnsafeOutputDirectory(
+                    f"paths.output ({output}) overlaps paths.{key} ({source}); "
+                    "the output folder must be separate from every source folder."
+                )
+
     def clean_output(self) -> None:
-        """Clean the output directory by removing all files."""
+        """Empty the output directory (a .git folder in it is kept)."""
         output_dir = self.paths.get("output")
         if not output_dir or not os.path.exists(output_dir):
             logger.warning(f"Output directory does not exist, nothing to clean: {output_dir}")
@@ -100,6 +142,8 @@ class SiteGenerator:
 
         failed_items = []
         for item in os.listdir(output_dir):
+            if item in KEPT_BY_CLEAN:
+                continue
             item_path = os.path.join(output_dir, item)
             try:
                 _remove_path(item_path)
@@ -131,7 +175,8 @@ class SiteGenerator:
         """
         self._start_statistics()
         try:
-            self._run_build(skip_images, skip_cache, show_progress)
+            with active_build(self.variable_manager.script_hooks()):
+                self._run_build(skip_images, skip_cache, show_progress)
         except Exception as e:
             self.stats.finish()
             logger.error(f"Error generating site: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
@@ -155,7 +200,8 @@ class SiteGenerator:
             _count_build_steps(blog_enabled, skip_images), visible=show_progress
         )
 
-        self._written_outputs = {}
+        self.output_manifest = self._new_output_manifest()
+        self.blog_processor.output_manifest = self.output_manifest
         self.accessibility_report = None
 
         # Post and page metadata come first so data scripts can reference them.
@@ -192,6 +238,7 @@ class SiteGenerator:
         pages = [page for page in map(self._page_entry, page_files) if page is not None]
         pages.sort(key=lambda page: page["url"])
         self.variable_manager.set("all_pages", pages, "global")
+        self.template_processor.set_page_urls([page["url"] for page in pages])
         self._progress.detail(f"{_count(len(pages), 'page')} found")
 
     def _page_entry(self, file_path: Path) -> Optional[dict[str, Any]]:
@@ -203,7 +250,11 @@ class SiteGenerator:
         """
         try:
             with open(file_path, encoding="utf-8") as f:
-                front_matter, _body = self.template_processor.extract_front_matter(f.read())
+                front_matter, _body = self.template_processor.extract_front_matter(
+                    f.read(), str(file_path)
+                )
+        except FrontMatterError:
+            return None  # reported as a build error when the page is rendered
         except (OSError, UnicodeDecodeError) as e:
             logger.error(f"Error reading page metadata from {file_path}: {e}")
             return None
@@ -244,14 +295,16 @@ class SiteGenerator:
         skip = None if skip_images else self.image_processor.owns_static_file
         self._progress.step("Copying static files")
         with self._timed_phase("static_copy"):
-            copy_static_files(static_dir, output_dir, skip=skip)
+            for copied in copy_static_files(static_dir, output_dir, skip=skip):
+                self.output_manifest.keep(copied)
             # Dithering CSS/JS ship with the package (single source of
             # truth) and are only emitted — always refreshed — when
             # dithering is enabled.
             if self.config.get("images", "dither", default=True):
                 copy_core_static_files(output_dir)
             if not static_dir or not os.path.exists(static_dir):
-                copy_template_static_files(self.base_dir, output_dir)
+                for copied in copy_template_static_files(self.base_dir, output_dir):
+                    self.output_manifest.keep(copied)
 
     def _process_images(self, skip_cache: bool) -> None:
         content_dir = self.paths.get("content", "")
@@ -278,8 +331,9 @@ class SiteGenerator:
         self._progress.step("Finalizing output")
         with self._timed_phase("finalize"):
             self.variable_manager.save()
+            self.output_manifest.remove_stale()
             if self.config.get("build", "show_page_size", default=False):
-                inject_page_size_labels(self.paths["output"])
+                inject_page_size_labels(self.paths["output"], self.output_manifest.rendered_files())
             self._check_accessibility()
 
     def _check_accessibility(self) -> None:
@@ -292,7 +346,7 @@ class SiteGenerator:
         mode = self.config.accessibility_check_mode()
         if mode == "off":
             return
-        report = check_output_dir(self.paths["output"])
+        report = check_output_dir(self.paths["output"], self.output_manifest.rendered_files())
         self.accessibility_report = report
         _log_accessibility_report(report)
         if mode == "error" and report.blocking_count:
@@ -330,10 +384,9 @@ class SiteGenerator:
         try:
             self._process_page(file_path)
         except Exception as e:
-            logger.error(
-                f"Error processing page {file_path}: {e}",
-                exc_info=logger.isEnabledFor(logging.DEBUG),
-            )
+            message = f"Error processing page {file_path}: {e}"
+            logger.error(message, exc_info=logger.isEnabledFor(logging.DEBUG))
+            self.stats.errors.append(message)
 
     def _process_page(self, file_path: Path) -> None:
         """Render one content page and write it to its output path.
@@ -342,7 +395,6 @@ class SiteGenerator:
             file_path: Path to the page file.
         """
         output_path = self._output_path_for(file_path)
-        ensure_dir(output_path.parent)
 
         with open(file_path, encoding="utf-8") as f:
             content = f.read()
@@ -352,6 +404,7 @@ class SiteGenerator:
         )
 
         self._record_output(output_path, file_path)
+        ensure_dir(output_path.parent)  # only now: a failed page leaves no empty folder
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(processed_content)
 
@@ -368,16 +421,8 @@ class SiteGenerator:
         return output_path
 
     def _record_output(self, output_path: Path, file_path: Path) -> None:
-        """Remember which source wrote output_path; warn when two collide (the later wins)."""
-        written = self._written_outputs
-        out_key = str(output_path)
-        prior_source = written.get(out_key)
-        if prior_source and prior_source != str(file_path):
-            logger.warning(
-                f"Page outputs collide: '{file_path}' and '{prior_source}' "
-                f"both write to {output_path} — the later file wins"
-            )
-        written[out_key] = str(file_path)
+        """Record the page as this build's output; collisions with posts warn too."""
+        self.output_manifest.record(str(output_path), str(file_path))
 
 
 class _StepProgress:

@@ -19,7 +19,7 @@ Rules that apply to every plan (see also `/CLAUDE.md`):
 | # | Plan | Size | Status |
 |---|------|------|--------|
 | 04 | [Single-parse HTML pipeline](04-single-parse-html-pipeline.md) | M | Mostly done: a post's HTML is parsed once for size data, and the dithering assets are linked instead of inlined. Left: `TemplateProcessor.finish_page` parses every page when dithering is on. |
-| 06 | [Path normalization](06-path-normalization.md) | S | Partly done: `SiteGenerator` uses `Config.normalize_paths`. Left: `normalize_paths` still creates the output and cache directories. |
+| 06 | [Path normalization](06-path-normalization.md) | S | Done: `SiteGenerator` uses `Config.normalize_paths`, which only resolves paths; `SiteGenerator` creates the output and cache folders after checking them. |
 | 08 | [Dead image config keys](08-dead-config-keys.md) | S | Open. `images.lazy_loading` and `images.grayscale_before_dither` still do nothing. |
 | 10 | [Date formats and i18n groundwork](10-date-format-i18n.md) | S/M | Open. |
 | 11 | [Word-based excerpts](11-word-excerpts.md) | S | Open. |

@@ -37,6 +37,20 @@ class TestRss:
             assert parsed.tzinfo is not None
 
 
+def test_control_characters_do_not_break_the_feed(site_factory, builder):
+    """B60: text pasted from elsewhere can carry characters XML 1.0 forbids."""
+    site = site_factory("blog", overlay="blog_site")
+    (site / "content" / "blog" / "2025-06-01-ctl.md").write_text(
+        # YAML's own "\v" escape puts a vertical tab (U+000B) in the title.
+        '---\ntitle: "Ctl\\v title"\ndate: 2025-06-01\n---\nBody\x0c with \x01 controls\n',
+        encoding="utf-8",
+    )
+    _, out = builder(site)
+    tree = ET.parse(next(out.rglob("feed.xml")))
+    titles = [t.text for t in tree.getroot().iter("title")]
+    assert "Ctl title" in titles
+
+
 def test_feed_path_may_point_into_a_subdirectory(site_factory, builder):
     site = site_factory("blog", overlay="blog_site")
     _, out = builder(site, config_overrides={("blog", "rss", "path"): "feeds/blog.xml"})

@@ -18,13 +18,13 @@
         </div>
     </header>
 
-    {% set cover = page.cover_img_dithered or page.cover_img %}
+    {% set cover = page.cover_dithered_url or page.cover_img %}
     {% if cover %}
     <div class="post-cover">
         {# A dithered cover names its original so dithering.js adds the toggle.
            The cover is decorative unless the post describes it with cover_alt
            (a key of the post's front matter). #}
-        <img src="{{ cover }}" alt="{{ page.cover_alt | default('') }}"{% if page.cover_img_dithered %} class="dithered" data-original-src="{{ page.cover_img_original }}"{% endif %}>
+        <img src="{{ cover }}" alt="{{ page.cover_alt | default('') }}"{% if page.cover_dithered_url and page.cover_dithered_url != page.cover_url %} class="dithered" data-original-src="{{ page.cover_url }}"{% endif %}>
     </div>
     {% endif %}
 
