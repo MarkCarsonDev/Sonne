@@ -21,6 +21,12 @@ from markupsafe import Markup
 
 from sonne.processors.blog_urls import BlogUrls
 from sonne.processors.dithered_images import DitheredImages
+from sonne.processors.wikilinks import (
+    WikiLinkExtension,
+    WikiLinkIndex,
+    convert_image_embeds,
+    resolve_wikilinks,
+)
 from sonne.utils.build_stats import BuildStatistics
 from sonne.utils.constants import MARKDOWN_EXTENSIONS
 from sonne.utils.html_parsing import parse_html
@@ -142,6 +148,10 @@ class TemplateProcessor:
         # Canonical path -> URL of each content page (set_page_urls), for page_url().
         self._page_urls: dict[str, str] = {}
         self.dithering_enabled = self.config.get("images", "dither", default=True)
+        self.wikilinks_enabled = bool(self.config.get("content", "wikilinks", default=False))
+        # Every page and post URL (set_wikilink_targets); until it is set,
+        # wikilinks stay placeholders for resolve_wikilinks() to finish.
+        self._wikilink_index: Optional[WikiLinkIndex] = None
         logger.info(f"Dithering enabled: {self.dithering_enabled}")
         # Bare names that moved under `data` (name -> where it is now); a
         # template that still uses one gets a warning saying so, once.
@@ -214,6 +224,20 @@ class TemplateProcessor:
     def set_page_urls(self, urls: list[str]) -> None:
         """The URLs of this build's content pages, for page_url()."""
         self._page_urls = {canonical_page_path(url): url for url in urls}
+
+    def set_wikilink_targets(self, entries: list[tuple[str, str]]) -> None:
+        """The (source path, URL) of every page and post, for resolving wikilinks."""
+        self._wikilink_index = WikiLinkIndex(entries, self.paths.get("content", ""))
+
+    def resolve_wikilinks(self, html_content: str, source: str) -> str:
+        """Point the wikilink placeholders in html_content at their pages.
+
+        Content converted before set_wikilink_targets() (blog posts, which
+        are collected first) keeps placeholders until this is called.
+        """
+        if not self.wikilinks_enabled or self._wikilink_index is None:
+            return html_content
+        return resolve_wikilinks(html_content, self._wikilink_index, source, slugify)
 
     def page_url(self, path: str) -> str:
         """The URL of the content page at path, in the configured URL style.
@@ -458,8 +482,17 @@ class TemplateProcessor:
         # Replace image paths from /static/images/ to /images/
         content_without_front_matter = self._replace_image_paths(content_without_front_matter)
 
+        if self.wikilinks_enabled:
+            content_without_front_matter = convert_image_embeds(
+                content_without_front_matter, source, self.paths.get("content", "")
+            )
+
         # Convert Markdown to HTML
-        html_content = _render_markdown(content_without_front_matter)
+        html_content = _render_markdown(
+            content_without_front_matter,
+            [WikiLinkExtension()] if self.wikilinks_enabled else [],
+        )
+        html_content = self.resolve_wikilinks(html_content, source)
 
         # Process image tags for dithering support
         if self.dithering_enabled and rewrite_dithered:
@@ -899,10 +932,12 @@ def _heading_slug(value: str, separator: str) -> str:
 MARKDOWN_EXTENSION_CONFIGS = {"markdown.extensions.toc": {"slugify": _heading_slug}}
 
 
-def _render_markdown(text: str) -> str:
-    """Convert Markdown to HTML with Sonne's extension set."""
+def _render_markdown(text: str, extra_extensions: Optional[list[Any]] = None) -> str:
+    """Convert Markdown to HTML with Sonne's extension set (plus wikilinks when on)."""
     return markdown.markdown(
-        text, extensions=MARKDOWN_PARSER_EXTENSIONS, extension_configs=MARKDOWN_EXTENSION_CONFIGS
+        text,
+        extensions=[*MARKDOWN_PARSER_EXTENSIONS, *(extra_extensions or [])],
+        extension_configs=MARKDOWN_EXTENSION_CONFIGS,
     )
 
 

@@ -394,6 +394,11 @@
           "type": "boolean",
           "description": "Render content files through Jinja before markdown conversion (variables, loops, script-registered functions). Per-file front matter `jinja: true|false` overrides this either way.",
           "default": false
+        },
+        "wikilinks": {
+          "type": "boolean",
+          "description": "Turn Obsidian-style wikilinks into links: [[page]] and [[page|text]] link to the page or post with that path or file name (ignoring case), [[page#Heading]] to a heading, and ![[image.jpg|alt]] embeds an image like ![alt](image.jpg).",
+          "default": false
         }
       }
     },

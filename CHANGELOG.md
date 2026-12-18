@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Wikilinks**: with `content.wikilinks: true`, Markdown pages and posts
+  can use Obsidian-style `[[page]]`, `[[page|text]]` and `[[page#Heading]]`
+  links, found by path or file name (ignoring case) and written in the
+  site's `url_style`, and `![[image.jpg|alt]]` embeds, handled exactly
+  like `![alt](image.jpg)` (post images are resized and dithered). Missing
+  and ambiguous targets warn. Off by default, so existing `[[` text keeps
+  its meaning.
 - **Full post content in the RSS feed**: each item now carries the post's
   whole HTML in `<content:encoded>`, with relative link and image URLs made
   absolute (images keep pointing at the dithered copies) and the "view

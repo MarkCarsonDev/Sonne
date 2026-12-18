@@ -105,6 +105,9 @@ DEFAULT_CONFIG = {
         # content (code samples) can never break by surprise; a per-file
         # front matter key `jinja: true|false` overrides this either way.
         "render_jinja": False,
+        # Obsidian-style [[page|text]] links and ![[image.jpg|alt]] embeds.
+        # Off by default so `[[` in existing content keeps its meaning.
+        "wikilinks": False,
     },
     "url_style": {
         "prod": "clean",

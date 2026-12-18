@@ -209,6 +209,7 @@ class SiteGenerator:
             self._collect_post_metadata()
         page_files = self._page_files()
         self._collect_page_metadata(page_files)
+        self._resolve_post_wikilinks()
         self._run_data_scripts()
         self._copy_static_files(skip_images)
         if not skip_images:
@@ -240,6 +241,26 @@ class SiteGenerator:
         self.variable_manager.set("all_pages", pages, "global")
         self.template_processor.set_page_urls([page["url"] for page in pages])
         self._progress.detail(f"{_count(len(pages), 'page')} found")
+
+    def _resolve_post_wikilinks(self) -> None:
+        """Give wikilinks every page and post URL, and resolve the ones in posts.
+
+        Posts are converted while they are collected, before the URLs of the
+        pages and later posts are known, so their links are finished here.
+        """
+        processor = self.template_processor
+        if not processor.wikilinks_enabled:
+            return
+        pages = self.variable_manager.get("all_pages", []) or []
+        posts = (
+            self.blog_processor.posts if self.config.get("blog", "enabled", default=True) else []
+        )
+        processor.set_wikilink_targets(
+            [(page["source_path"], page["url"]) for page in pages]
+            + [(post["source_path"], post["full_url"]) for post in posts]
+        )
+        for post in posts:
+            post["content"] = processor.resolve_wikilinks(post["content"], post["source_path"])
 
     def _page_entry(self, file_path: Path) -> Optional[dict[str, Any]]:
         """A page's front matter plus its title, url, section and source path.

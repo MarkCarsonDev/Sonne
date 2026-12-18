@@ -152,6 +152,30 @@ A site that has no template of one of these names gets Sonne's [built-in one](#b
 
 With `blog.enabled: false`, files in the blog folder are rendered as ordinary pages.
 
+### Wikilinks
+
+With `content.wikilinks: true`, Markdown content can use the links of Obsidian and other note-taking tools:
+
+```yaml
+content:
+  wikilinks: true
+```
+
+| Write | Get |
+|-------|-----|
+| `[[about]]` | A link to the page or post whose file is `about.md`, with the text "about". |
+| `[[about\|Who we are]]` | The same link, with the text "Who we are". |
+| `[[projects/solar-oven]]` | A link by path under `content/`, for when two files share a name. |
+| `[[about#Our Story]]`, `[[#Our Story]]` | A link to a heading on that page, or on this one. |
+| `![[photo.jpg\|A solar oven]]` | The image, exactly as `![A solar oven](photo.jpg)`. |
+| `![[photo.jpg\|300]]`, `![[photo.jpg\|300x200]]` | The image with that width (and height). |
+
+- A target matches a page or post by its path under `content/` or by its file name alone, ignoring case and a `.md` suffix. A post is found by its file name (`2025-04-01-my-post`), not its title or slug. Links follow [`url_style`](#url-styles-and-environments).
+- When several files have the name, the build warns and links to the first by path. A target that matches nothing is shown as plain text in `<span class="wikilink-missing">`, and the build warns.
+- An image embed uses the image beside the page when there is one; otherwise the one file of that name anywhere under `content/`. Images in posts are then resized and dithered like any other post image; on regular pages, see [Images](#images).
+- Embedding a page (`![[about]]`) makes a link to it; Sonne does not copy one page into another.
+- Wikilinks in code spans and code blocks stay as written.
+
 ### Jinja in content
 
 Content files can be rendered through Jinja before Markdown conversion, which gives them variables, loops, filters and `{% include %}`. It is off by default. Turn it on for the whole site:
@@ -591,6 +615,7 @@ Relative to the site directory unless absolute.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `content.render_jinja` | `false` | Render content files through Jinja before Markdown. Front matter `jinja: true` or `false` overrides it per file. See [Jinja in content](#jinja-in-content). |
+| `content.wikilinks` | `false` | Turn Obsidian-style `[[page]]` links and `![[image.jpg]]` embeds in Markdown into links and images. See [Wikilinks](#wikilinks). |
 | `variables.file` | `sonne_variables.json` | File used by `variables.preserve_prior`. |
 | `variables.preserve_prior` | `false` | Keep script-produced variables between builds. By default every build starts fresh. |
 | `variables.flatten_data` | `false` | Legacy: also expose data files and script variables flat, next to site config, where they can replace it. They are always available as `data.<name>`. Will be removed. |
