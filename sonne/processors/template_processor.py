@@ -16,6 +16,7 @@ import jinja2
 import markdown
 import yaml
 from bs4 import BeautifulSoup, Tag
+from bs4.element import Comment, NavigableString
 from jinja2 import TemplateAssertionError, TemplateSyntaxError, UndefinedError
 from markupsafe import Markup
 
@@ -1068,6 +1069,40 @@ def _wrap_in_dither_figure(soup: BeautifulSoup, img, image_id: str) -> None:
     figure.append(img_wrapper)
     if figcaption is not None:
         figure.append(figcaption)
+    _lift_out_of_paragraph(soup, figure)
+
+
+def _lift_out_of_paragraph(soup: BeautifulSoup, figure: Tag) -> None:
+    """Move a figure out of the <p> Markdown put its image in (B118).
+
+    A <p> cannot hold a <figure>: browsers end the paragraph before it and
+    leave an empty one after. Text before the figure stays in the paragraph,
+    text after it goes to a new paragraph after the figure, and a paragraph
+    left with nothing in it is removed.
+    """
+    paragraph = figure.parent
+    if not isinstance(paragraph, Tag) or paragraph.name != "p":
+        return
+    after = soup.new_tag("p")
+    for node in list(figure.next_siblings):
+        after.append(node.extract())
+    paragraph.insert_after(figure.extract())
+    figure.insert_after(after)
+    for part in (paragraph, after):
+        _trim_edge_whitespace(part)
+        if part.find(True) is None and not part.get_text(strip=True):
+            part.decompose()
+
+
+def _trim_edge_whitespace(paragraph: Tag) -> None:
+    """Drop the line breaks left at a split paragraph's start and end."""
+    for index, strip in ((0, str.lstrip), (-1, str.rstrip)):
+        # Read the contents again each time: the first node may be the last.
+        if not paragraph.contents:
+            return
+        node = paragraph.contents[index]
+        if isinstance(node, NavigableString) and not isinstance(node, Comment):
+            node.replace_with(strip(str(node)))
 
 
 def _dither_figcaption(soup: BeautifulSoup, img) -> Optional[Tag]:

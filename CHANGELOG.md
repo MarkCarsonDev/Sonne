@@ -353,6 +353,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   paint, and the JS no longer polls the nonexistent `/api/battery-status`.
 
 ### Fixed
+- A post image on its own line, or in the middle of a paragraph, was
+  wrapped in its dithered `<figure>` inside the paragraph. A `<p>` can't
+  hold a `<figure>`, so browsers ended the paragraph early and left an
+  empty one after each photo. The figure now sits between paragraphs,
+  splitting the text around it (B118).
 - Turning off tag or category pages (`blog.taxonomies.<name>.enabled: false`)
   left links to them: the built-in post list linked "All categories", the
   blog starter's footer "Tags", and posts their terms. `tag_url()` and

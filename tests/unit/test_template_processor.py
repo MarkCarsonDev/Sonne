@@ -279,3 +279,35 @@ class TestBlogFigures:
 
         assert figure.find("figcaption") is None
         assert figure.find("button") is not None
+
+    def html(self, site, markdown):
+        processor = make_processor(site, {("images", "dither"): True})
+        _, html = processor.process_markdown(markdown)
+        return html
+
+    def test_image_on_its_own_line_is_not_left_in_a_paragraph(self, site):
+        """B118: <p><figure>...</figure></p> is invalid; browsers leave empty paragraphs."""
+        html = self.html(site, "Before.\n\n![A red square](pic.png)\n\nAfter.")
+        soup = BeautifulSoup(html, "html.parser")
+
+        figure = soup.find("figure")
+        assert figure is not None
+        assert figure.parent is soup  # top level, like the paragraphs around it
+        assert [p.get_text(strip=True) for p in soup.find_all("p")] == ["Before.", "After."]
+
+    def test_image_inside_text_splits_the_paragraph(self, site):
+        """B118: an image in running text ends up between two paragraphs, not inside one."""
+        html = self.html(site, "Some edible plants!\n![A red square](pic.png)\nThe bees.")
+        soup = BeautifulSoup(html, "html.parser")
+
+        figure = soup.find("figure")
+        assert figure is not None
+        assert figure.find_parent("p") is None
+        texts = [p.get_text(strip=True) for p in soup.find_all("p")]
+        assert texts == ["Some edible plants!", "The bees."]
+        before, after = figure.find_previous_sibling("p"), figure.find_next_sibling("p")
+        assert before is not None and after is not None
+        assert (before.get_text(strip=True), after.get_text(strip=True)) == (
+            "Some edible plants!",
+            "The bees.",
+        )
