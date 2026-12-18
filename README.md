@@ -348,8 +348,8 @@ Use these functions for links to blog pages. They follow `blog.directory` and `u
 | Function | Returns the URL of |
 |----------|--------------------|
 | `blog_url()`, `blog_url(2)` | The post index, or one of its pages. |
-| `tag_url("name")`, `tag_url()` | A tag's page, or the list of all tags. |
-| `category_url("name")`, `category_url()` | A category's page, or the list of all categories. |
+| `tag_url("name")`, `tag_url()` | A tag's page, or the list of all tags. An empty string when tag pages are turned off: `{% if tag_url() %}...{% endif %}`. |
+| `category_url("name")`, `category_url()` | A category's page, or the list of all categories. An empty string when category pages are turned off. |
 | `archive_url(2025)`, `archive_url(2025, 4)`, `archive_url(2025, 4, 1)` | A year, month or day archive. |
 | `feed_url()` | The RSS feed, or an empty string when no feed is written: `{% if feed_url() %}<link rel="alternate" ...>{% endif %}`. |
 | `page_url("/about")` | A content page in the site's `url_style` (`/about`, `/about/` or `/about.html`), however the link spells it; a `?query` or `#fragment` is kept. Use it for navigation, so links work in every URL style. A path that is no page is formatted for the URL style. |

@@ -33,12 +33,24 @@ class BlogUrls:
         return self._format(blog_url if page == 1 else f"{blog_url}/page/{page}")
 
     def tag(self, name: Optional[str] = None) -> str:
-        """The page listing posts with this tag; with no tag, the index of all tags."""
+        """The page listing posts with this tag; with no tag, the index of all tags.
+
+        "" when tag pages are not written, like feed() (B117).
+        """
         return self._taxonomy(TAGS, name)
 
     def category(self, name: Optional[str] = None) -> str:
-        """The page listing posts in this category; with none, the index of all categories."""
+        """The page listing posts in this category; with none, the index of all categories.
+
+        "" when category pages are not written, like feed() (B117).
+        """
         return self._taxonomy(CATEGORIES, name)
+
+    def taxonomy_enabled(self, taxonomy_type: str) -> bool:
+        """Whether tag or category pages are written: the blog and the taxonomy are on."""
+        if not self._config.get("blog", "enabled", default=True):
+            return False
+        return bool(self._config.get("blog", "taxonomies", taxonomy_type, "enabled", default=True))
 
     def term_page(self, taxonomy_type: str, slug: str) -> str:
         """A tag or category page by its already-slugified term."""
@@ -84,6 +96,8 @@ class BlogUrls:
         return f"/{self.feed_path()}" if self.feed_enabled() else ""
 
     def _taxonomy(self, taxonomy_type: str, name: Optional[str]) -> str:
+        if not self.taxonomy_enabled(taxonomy_type):
+            return ""
         if name is None:
             return self.taxonomy_index(taxonomy_type)
         return self.term_page(taxonomy_type, slugify(name))

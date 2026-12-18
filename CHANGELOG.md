@@ -353,6 +353,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   paint, and the JS no longer polls the nonexistent `/api/battery-status`.
 
 ### Fixed
+- Turning off tag or category pages (`blog.taxonomies.<name>.enabled: false`)
+  left links to them: the built-in post list linked "All categories", the
+  blog starter's footer "Tags", and posts their terms. `tag_url()` and
+  `category_url()` now return an empty string for a taxonomy that is off,
+  like `feed_url()`, and the built-in and starter templates show such terms
+  as text (B117).
 - **Data loss:** `paths.output` pointing at the site folder (`.`), a folder
   containing it (`..`), or a source folder (`content`, `templates`,
   `static`, `data`, `scripts`, or a folder inside one) made

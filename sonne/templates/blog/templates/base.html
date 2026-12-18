@@ -36,7 +36,7 @@
                 </div>
                 <nav class="footer-links" aria-label="Footer">
                     {% if feed_url() %}<a href="{{ feed_url() }}">RSS</a>{% endif %}
-                    <a href="{{ tag_url() }}">Tags</a>
+                    {% if tag_url() %}<a href="{{ tag_url() }}">Tags</a>{% endif %}
                 </nav>
             </div>
         </div>

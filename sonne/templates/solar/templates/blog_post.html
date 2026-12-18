@@ -12,7 +12,7 @@
             {% if page.categories %}
             • In
             {% for category in page.categories %}
-            <a href="{{ category_url(category) }}">{{ category }}</a>{% if not loop.last %}, {% endif %}
+            {% if category_url(category) %}<a href="{{ category_url(category) }}">{{ category }}</a>{% else %}{{ category }}{% endif %}{% if not loop.last %}, {% endif %}
             {% endfor %}
             {% endif %}
         </div>
@@ -37,7 +37,7 @@
         <h2>Tags</h2>
         <div class="tags">
             {% for tag in page.tags %}
-            <a href="{{ tag_url(tag) }}" class="tag">{{ tag }}</a>
+            {% if tag_url(tag) %}<a href="{{ tag_url(tag) }}" class="tag">{{ tag }}</a>{% else %}<span class="tag">{{ tag }}</span>{% endif %}
             {% endfor %}
         </div>
     </footer>

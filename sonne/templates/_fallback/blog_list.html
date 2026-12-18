@@ -48,8 +48,10 @@
     </nav>
     {% endif %}
 
+    {% if tag_url() or category_url() %}
     <nav class="tag-nav" aria-label="Blog">
-        <p><a href="{{ tag_url() }}">All tags</a> · <a href="{{ category_url() }}">All categories</a></p>
+        <p>{% if tag_url() %}<a href="{{ tag_url() }}">All tags</a>{% endif %}{% if tag_url() and category_url() %} · {% endif %}{% if category_url() %}<a href="{{ category_url() }}">All categories</a>{% endif %}</p>
     </nav>
+    {% endif %}
 </div>
 {% endblock %}

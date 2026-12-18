@@ -57,3 +57,33 @@ def test_feed_link_follows_the_feed(site_factory, builder):
     assert 'href="/rss.xml"' in (out / "index.html").read_text("utf-8")
     _, out = builder(site, {("blog", "rss"): False}, skip_images=True)
     assert "application/rss+xml" not in (out / "index.html").read_text("utf-8")
+
+
+@pytest.mark.parametrize("taxonomy", ["tags", "categories"])
+@pytest.mark.parametrize("starter", ["blog", "portfolio", "solar"])
+def test_links_resolve_with_a_taxonomy_off(site_factory, builder, starter, taxonomy):
+    """B117: listings linked "All categories" (and starters "Tags") when they weren't written."""
+    site = site_factory(starter)
+    _, out = builder(site, {("blog", "taxonomies", taxonomy, "enabled"): False}, skip_images=True)
+    assert _broken_links(out) == []
+
+
+def test_taxonomy_url_is_empty_when_off(site_factory, builder):
+    """B117: like feed_url(), tag_url()/category_url() are "" for an unwritten taxonomy."""
+    site = site_factory("blog")
+    generator, _ = builder(
+        site, {("blog", "taxonomies", "categories", "enabled"): False}, skip_images=True
+    )
+    env = generator.template_processor.jinja_env
+    assert env.from_string("[{{ category_url() }}|{{ category_url('x') }}]").render() == "[|]"
+    assert env.from_string("{{ tag_url() }}").render() != ""
+
+
+def test_fallback_listing_links_resolve_with_categories_off(site_factory, builder):
+    """B117: the built-in blog_list.html linked the categories index regardless."""
+    site = site_factory("blog")
+    (site / "templates" / "blog_list.html").unlink()
+    _, out = builder(
+        site, {("blog", "taxonomies", "categories", "enabled"): False}, skip_images=True
+    )
+    assert _broken_links(out) == []

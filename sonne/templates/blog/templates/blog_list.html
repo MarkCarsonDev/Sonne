@@ -34,7 +34,7 @@
             {% if post.tags %}
             <ul class="post-tags" aria-label="Tags">
                 {% for tag in post.tags %}
-                <li><a href="{{ tag_url(tag) }}" class="tag">{{ tag }}</a></li>
+                <li>{% if tag_url(tag) %}<a href="{{ tag_url(tag) }}" class="tag">{{ tag }}</a>{% else %}<span class="tag">{{ tag }}</span>{% endif %}</li>
                 {% endfor %}
             </ul>
             {% endif %}
